@@ -2,16 +2,31 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "feat/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feat/**"]
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install project
+        run: pip install -e ".[test]"
+
+      - name: Run tests
+        run: pytest -q
 
       - name: Validate repository structure
         shell: bash
@@ -19,7 +34,20 @@ jobs:
           test -f README.md
           test -f docs/architecture.md
           test -f docs/project-roadmap.md
+          test -f docs/product-design.md
+          test -f docs/calculation-validation-report.md
+          test -f docs/historical-data-contract.md
+          test -f docs/public-invoice-data-experiment.md
+          test -f experiments/train_payment_baseline.py
+          test -f tests/test_payment_training.py
           test -f research/problem-statement.md
           test -f research/existing-solutions.md
           test -f research/research-log.md
+          test -f research/final-research-conclusion-2026-09-29.md
+          test -f docs/implementation-gate-protocol.md
+          test -f docs/implementation-gate-result.md
+          test -f docs/financing-model-assumptions.md
+          test -f docs/csv-input-format.md
+          test -f examples/receivables.csv
+          test -f experiments/run_implementation_gate.py
           echo "Repository structure OK"

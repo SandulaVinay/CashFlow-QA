@@ -1,58 +1,101 @@
-# Project Roadmap
+# Project Roadmap — MSME Receivables Decision Lab
 
-## Phase 0 — Research
+## Phase 0 — Research ✅
 
-- Identify the exact problem statement.
-- Review open-source implementations.
-- Review academic research.
-- Review commercial products.
-- Document the gap hypothesis.
+- Problem definition
+- Existing market scan
+- Commercial/open-source research
+- Gap validation
+- Final project direction
 
-## Phase 1 — Data foundation
+## Phase 1 — Product design ✅
 
-- Define canonical schema.
-- Build ingestion pipeline.
-- Build validation checks.
-- Create reproducible synthetic/reference data.
+- User journey
+- Domain model
+- Simulation model
+- Policy definitions
+- UI information architecture
+- MVP success criteria
 
-## Phase 2 — Forecasting baseline
+## Phase 2 — MVP simulation engine ✅ complete; implementation gate: GO (synthetic)
 
-- Implement transparent baseline methods.
-- Build time-aware backtesting.
-- Define metrics.
-- Produce first reliability report.
+- Canonical Python models
+- Synthetic dataset generator
+- Daily cash simulator
+- Payment-delay baseline
+- Four actions (wait, follow-up, TReDS, OD/other) with facility limits (financing-terms-v2)
+- Nine policies, including optimizer v2 and a finance-only ablation
+- Cash-flow metrics and daily cash curve
+- Automated regression tests
+- Reproducible single-scenario experiment
+- 500-scenario synthetic benchmark and failure-case analysis
+- Cost-aware objective comparison using expected cash-buffer deficit amount-days
 
-## Phase 3 — Advanced forecasting
+The pre-registered [implementation gate](implementation-gate-protocol.md) returned **GO** ([result](implementation-gate-result.md)): on 24 synthetic portfolios the calibrated optimizer had fewer shortfall days than all five baselines, at a higher total action cost than four of them. The criteria do not bound cost, and naive finance-everything policies also pass them (post-hoc check in the result's analyst notes), so the GO does not show cost efficiency. Follow-up planning was not exercised in that run (the ablation is uninformative). The registered optimizer uses the calibrated configuration (q 0.75, penalty rate 1.0). Earlier 500-scenario benchmark numbers are superseded by financing-terms-v2. None of these results is evidence of performance on real SMEs.
 
-- Add candidate ML methods.
-- Compare against baselines.
-- Evaluate model stability.
-- Measure forecast bias.
+## Phase 3 — API + CSV prototype ✅ API and CSV done; web UI out of scope for this phase
 
-## Phase 4 — Stress testing
+- FastAPI health, demo-generation, policy-comparison, `/evidence` and `/compare-csv` routes are implemented.
+- CSV upload is done: receivables (with history rows and leakage-safe history derivation), obligations, financing and settings, sent as CSV text in JSON (`docs/csv-input-format.md`), plus the `experiments/run_decision_lab.py` CLI.
+- Evidence table and per-invoice counterfactuals are implemented.
+- A React + Tailwind UI (receivables table, cash calendar, comparison and evidence screens) is out of scope for this phase.
 
-- Define financial shock library.
-- Recalculate cash-flow outcomes.
-- Produce scenario reports.
+## Phase 4 — Realistic datasets 🔄 initial public dataset and modeling pipeline added
 
-## Phase 5 — Decision intelligence
+- Timestamp-aware historical-data contract: invoices, partial payments, obligation versions, cash-balance snapshots, and financing-offer history.
+- Event time vs recorded time and source completeness watermark.
+- Rolling-origin payment-timing backtest that reports censored receivables and late-recorded payments separately.
+- Public IBM Finance Factoring late-payment CSV inspected: 2,466 invoice rows and 100 pseudonymous customer IDs.
+- Deterministic training script added for a late-payment classifier and days-late regressor using a chronological split.
+- Post-outcome/ambiguous columns (`SettledDate`, `DaysToSettle`, `DaysLate`, `Disputed`, `PaperlessDate`, `PaperlessBill`) excluded from predictor features.
+- Source CSV is not committed; the training report records its SHA-256.
 
-- Identify cash-flow drivers.
-- Evaluate measurable response scenarios.
-- Add recommendation explanations.
+### Current public-data limitation
 
-## Phase 6 — AI explanation layer
+The inspected CSV copy contains only settled invoices and no record-time timestamps, partial receipt ledger, cash balances, obligations, or financing offers. The amount range and fixed 30-day terms are constrained, and real-world provenance/license conditions have not been independently verified. An exploratory chronological holdout showed promise for the late classifier and a marginal improvement for days-late regression, but those metrics must be reproduced from the exact downloadable file before publication. This dataset validates pipeline shape, not liquidity-policy performance.
 
-- Ask natural-language questions over verified results.
-- Add citations / traceability to underlying metrics.
-- Test hallucination resistance.
+### Exit gate
 
-## Phase 7 — Production hardening
+Before using a model for decisions, obtain owner-approved company histories with event timestamps and record-availability timestamps; validate partial settlements, credit notes, disputes, amendments and open-invoice censoring; then replay multiple rolling origins. The current settlement-history feature assumes a receipt becomes observable on its settlement date because the sample source lacks `recorded_at`. Full daily cash-ledger reconciliation and policy replay are still pending.
 
-- Docker.
-- Automated tests.
-- CI/CD.
-- Security review.
-- Observability.
-- Documentation.
-- Reproducibility test by an independent user.
+## Phase 5 — Advanced payment timing
+
+After validating the data contract and rolling baselines:
+- Compare global/customer history heuristics with simple statistical baselines.
+- Address open invoices and censoring; evaluate survival/time-to-event methods if appropriate.
+- Evaluate uncertainty intervals and calibration.
+- Only then compare more complex ML models under the same temporal splits.
+
+## Phase 6 — Advanced decision research
+
+- Implementation gate protocol v2 (next): a cost-bounded or cost-matched criterion, a "finance every feasible invoice" comparator, and portfolios where follow-up planning is actually exercised (see `docs/project-quality-review.md`)
+- Optimization formulation
+- Sensitivity analysis
+- Portfolio constraints
+- Financing-source comparisons
+- Small-invoice aggregation as a scenario
+
+## Phase 7 — AI explanation 🔄 template explanations done
+
+- Grounded explanation over verified outputs: deterministic templates with an enforced number-grounding check and "Insufficient evidence" wording are done; an injected LLM paraphraser is supported and rejected when it adds ungrounded numbers (no live LLM).
+- Natural-language query
+- Traceability
+- Hallucination tests
+
+## Phase 8 — Production hardening
+
+- Excel/database adapters with source data validation (simple CSV input exists)
+- Docker Compose
+- CI/CD
+- Security
+- Observability
+- Reproducibility test from clean environment
+- Documentation
+- Release
+
+## Phase 9 — Research communication
+
+- GitHub case study
+- Benchmark results
+- LinkedIn build-in-public posts
+- Final technical write-up
