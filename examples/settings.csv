@@ -1,0 +1,10 @@
+key,value
+as_of_date,2026-10-01
+opening_cash,1500000
+minimum_cash_buffer,1000000
+horizon_days,91
+follow_up_acceleration_days,7
+follow_up_success_probability,0.6
+follow_up_cost_per_invoice,1500
+payment_delay_shock_days,0
+seed,42

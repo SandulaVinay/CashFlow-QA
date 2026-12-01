@@ -14,16 +14,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from decision_lab.data import generate_benchmark_case
 from decision_lab.engine import compare_policies
+from decision_lab.policies import POLICIES as POLICY_REGISTRY
 
 
-POLICIES = [
-    "wait",
-    "largest_first",
-    "earliest_due_first",
-    "highest_delay_risk_first",
-    "cash_threshold",
-    "optimizer",
-]
+POLICIES = list(POLICY_REGISTRY)
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -61,7 +55,7 @@ def source_fingerprint() -> str:
     )
     for path in source_paths:
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
-        digest.update(path.read_bytes())
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
 
 
@@ -97,16 +91,10 @@ def main() -> None:
     failure_cases: list[dict] = []
     optimizer_more_shortfall_count = 0
     optimizer_higher_cost_count = 0
-    optimizer_exact_search_scenario_count = 0
-    optimizer_greedy_fallback_scenario_count = 0
 
     for offset in range(args.scenario_count):
         scenario_seed = args.seed + offset
         invoices, obligations, scenario = generate_benchmark_case(scenario_seed)
-        if sum(invoice.eligible_for_treds for invoice in invoices) <= 14:
-            optimizer_exact_search_scenario_count += 1
-        else:
-            optimizer_greedy_fallback_scenario_count += 1
         results = compare_policies(invoices, obligations, scenario, POLICIES)
         by_policy = {result.policy: result for result in results}
 
@@ -115,7 +103,7 @@ def main() -> None:
             values = policy_metrics[policy]
             values["minimum_cash"].append(metrics.minimum_cash)
             values["cash_shortfall_days"].append(metrics.cash_shortfall_days)
-            values["financing_cost"].append(metrics.financing_cost)
+            values["financing_cost"].append(metrics.financing_cost + metrics.follow_up_cost)
             values["financed_amount"].append(metrics.financed_amount)
             values["financed_invoice_count"].append(
                 float(metrics.financed_invoice_count)
@@ -127,13 +115,13 @@ def main() -> None:
         non_optimizer = [
             result.metrics
             for policy, result in by_policy.items()
-            if policy != "optimizer"
+            if policy not in ("optimizer", "optimizer_finance_only")
         ]
         best_baseline_shortfall = min(
             metric.cash_shortfall_days for metric in non_optimizer
         )
         same_shortfall_costs = [
-            metric.financing_cost
+            metric.financing_cost + metric.follow_up_cost
             for metric in non_optimizer
             if metric.cash_shortfall_days <= optimizer.cash_shortfall_days
         ]
@@ -142,14 +130,14 @@ def main() -> None:
             optimizer_more_shortfall_count += 1
         if (
             best_comparable_cost is not None
-            and optimizer.financing_cost > best_comparable_cost
+            and optimizer.financing_cost + optimizer.follow_up_cost > best_comparable_cost
         ):
             optimizer_higher_cost_count += 1
         if (
             optimizer.cash_shortfall_days > best_baseline_shortfall
             or (
                 best_comparable_cost is not None
-                and optimizer.financing_cost > best_comparable_cost
+                and optimizer.financing_cost + optimizer.follow_up_cost > best_comparable_cost
             )
         ):
             failure_cases.append(
@@ -163,7 +151,7 @@ def main() -> None:
                     "baseline_metrics": {
                         policy: result.metrics.model_dump()
                         for policy, result in by_policy.items()
-                        if policy != "optimizer"
+                        if policy not in ("optimizer", "optimizer_finance_only")
                     },
                 }
             )
@@ -178,8 +166,8 @@ def main() -> None:
         "dataset_version": "synthetic-benchmark-v1",
         "scenario_count": args.scenario_count,
         "base_seed": args.seed,
-        "policy_version": "mvp-v2",
-        "model_version": "heuristic-payment-timing-v2",
+        "policy_version": "decision-lab-v3",
+        "model_version": "payment-timing-v2+financing-terms-v2",
         "assumptions": {
             "horizon_days": 91,
             "invoice_count_range": [3, 16],
@@ -187,15 +175,11 @@ def main() -> None:
             "treds_annual_rate_range": [0.08, 0.24],
             "fee_assumption": "no financing fees in this benchmark, per user clarification",
             "treds_advance_rate_range": [0.9, 1.0],
-            "financing_caps": "per invoice in this prototype",
+            "financing_caps": "per-invoice max_amount; portfolio facility_limit when set (none in this benchmark)",
+            "financing_cost_metric": "financing cost plus follow-up cost (total action cost)",
             "payment_realization": "common across policies within each scenario",
             "decision_timing": "policies use expected timing, not realized future dates",
-            "optimizer_search": "exact subset search through 14 eligible invoices; greedy fallback above 14",
-            "optimizer_objective_order": [
-                "cash-shortfall days",
-                "financing cost",
-                "financed invoice count",
-            ],
+            "optimizer": "decision-lab-v3 deficit-targeted greedy on quantile payment days (OptimizerConfig defaults); see docs/financing-model-assumptions.md",
         },
         "policies": {
             policy: {
@@ -212,12 +196,10 @@ def main() -> None:
         "scenarios_with_optimizer_tradeoff_or_regression": len(failure_cases),
         "optimizer_more_shortfall_than_best_baseline_scenarios": optimizer_more_shortfall_count,
         "optimizer_higher_cost_at_equal_or_better_shortfall_scenarios": optimizer_higher_cost_count,
-        "optimizer_exact_search_scenarios": optimizer_exact_search_scenario_count,
-        "optimizer_greedy_fallback_scenarios": optimizer_greedy_fallback_scenario_count,
         "failure_cases_file": f"failure-cases-{experiment_id}.json",
     }
     report_lines = [
-        "# MSME Receivables Decision Lab — Benchmark Report",
+        "# MSME Receivables Decision Lab - Benchmark Report",
         "",
         f"- Experiment: `{experiment_id}`",
         f"- Commit: `{summary['commit_sha'] or 'unknown'}`",
@@ -230,7 +212,7 @@ def main() -> None:
         "",
         "Values below are median / p90 across scenarios. Amounts are rupees.",
         "",
-        "| Policy | Min cash (median / p90) | Shortfall days (median / p90) | Scenarios with any shortfall | Financing cost (median / p90) | Amount financed (median / p90) |",
+        "| Policy | Min cash (median / p90) | Shortfall days (median / p90) | Scenarios with any shortfall | Action cost: financing + follow-up (median / p90) | Amount financed (median / p90) |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     for policy, metrics in summary["policies"].items():

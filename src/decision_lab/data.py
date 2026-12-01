@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+from math import log
 from datetime import date, timedelta
 
 from .models import FinancingOffer, Invoice, Obligation, Scenario
@@ -153,6 +154,124 @@ def generate_benchmark_case(
         horizon_days=91,
         follow_up_acceleration_days=rng.choice([0, 3, 7, 10, 14]),
         payment_delay_shock_days=rng.choice([0, 7, 15, 30]),
+        seed=seed,
+        financing_offers=offers,
+    )
+    return invoices, obligations, scenario
+
+
+GATE_HISTORY_COUNTS = (0, 2, 4, 8, 15, 30, 60)
+
+
+def generate_gate_portfolio(
+    seed: int, invoice_count: int
+) -> tuple[list[Invoice], list[Obligation], Scenario]:
+    """Synthetic 13-week portfolio for the implementation gate.
+
+    Concentrated buyers (weights ``1/(k+1)``), log-normal amounts, a mix of
+    overdue and future due dates, an obligation load close to the receivable
+    book, TReDS (advance 1.0, no facility limit) and an OD facility capped at
+    15-35% of receivables. Synthetic only.
+    """
+    if invoice_count < 1:
+        raise ValueError("invoice_count must be at least 1")
+    rng = random.Random(seed)
+    as_of = date(2026, 10, 1)
+    horizon = 91
+
+    buyer_count = max(8, invoice_count // 12)
+    buyers = []
+    for k in range(buyer_count):
+        buyers.append(
+            {
+                "buyer_id": f"G{seed}-B{k + 1:03d}",
+                "late_rate": rng.uniform(0.1, 0.9),
+                "avg_delay": rng.uniform(5.0, 45.0),
+                "std_delay": rng.uniform(3.0, 20.0),
+                "on_treds": rng.random() < 0.6,
+                "history_invoice_count": rng.choice(GATE_HISTORY_COUNTS),
+            }
+        )
+    weights = [1.0 / (k + 1) for k in range(buyer_count)]
+
+    invoices: list[Invoice] = []
+    for index in range(invoice_count):
+        buyer = buyers[rng.choices(range(buyer_count), weights=weights)[0]]
+        raw = rng.lognormvariate(log(300_000), 0.8)
+        amount = float(round(min(max(raw, 25_000.0), 5_000_000.0), -3))
+        due = as_of + timedelta(days=rng.randint(-15, 75))
+        term = rng.choice([30, 45, 60, 90])
+        # Open invoices are issued on or before as_of_date.
+        invoice_date = min(due - timedelta(days=term), as_of)
+        invoices.append(
+            Invoice(
+                invoice_id=f"G{seed}-INV-{index + 1:04d}",
+                buyer_id=buyer["buyer_id"],
+                invoice_date=invoice_date,
+                due_date=due,
+                amount=amount,
+                historical_avg_delay_days=round(buyer["avg_delay"], 2),
+                historical_delay_std_days=round(buyer["std_delay"], 2),
+                historical_late_rate=round(buyer["late_rate"], 3),
+                eligible_for_treds=buyer["on_treds"],
+                history_invoice_count=buyer["history_invoice_count"],
+            )
+        )
+
+    receivables = sum(invoice.amount for invoice in invoices)
+    load = rng.uniform(0.85, 1.15) * receivables
+    obligations: list[Obligation] = []
+
+    def add(day: int, category: str, amount: float) -> None:
+        obligations.append(
+            Obligation(
+                date=as_of + timedelta(days=day),
+                category=category,
+                amount=round(amount, 2),
+            )
+        )
+
+    for day in (7, 37, 67):
+        add(day, "Payroll", 0.30 * load / 3)
+    supplier_days = list(range(3, 88, 7))  # 13 weekly dates: 3, 10, ..., 87
+    supplier_weights = [rng.uniform(0.7, 1.3) for _ in supplier_days]
+    weight_total = sum(supplier_weights)
+    for day, weight in zip(supplier_days, supplier_weights):
+        add(day, "Supplier", 0.45 * load * weight / weight_total)
+    for day in (20, 50, 80):
+        add(day, "Tax", 0.15 * load / 3)
+    for day in (5, 35, 65):
+        add(day, "Loan/EMI", 0.10 * load / 3)
+    obligations.sort(key=lambda item: (item.date, item.category))
+
+    opening_cash = round(rng.uniform(0.05, 0.20) * receivables, 2)
+    buffer = round(rng.uniform(0.04, 0.10) * receivables, 2)
+    offers = [
+        FinancingOffer(
+            source="TReDS",
+            annual_rate=round(rng.uniform(0.08, 0.14), 4),
+            fee_rate=0.0,
+            advance_rate=1.0,
+            max_amount=5_000_000,
+        ),
+        FinancingOffer(
+            source="OD",
+            annual_rate=round(rng.uniform(0.11, 0.18), 4),
+            fee_rate=0.0,
+            advance_rate=round(rng.uniform(0.75, 0.90), 4),
+            max_amount=5_000_000,
+            facility_limit=round(rng.uniform(0.15, 0.35) * receivables, 2),
+        ),
+    ]
+    scenario = Scenario(
+        as_of_date=as_of,
+        opening_cash=opening_cash,
+        minimum_cash_buffer=buffer,
+        horizon_days=horizon,
+        follow_up_acceleration_days=rng.choice([3, 7, 10, 14]),
+        follow_up_success_probability=round(rng.uniform(0.3, 0.7), 3),
+        follow_up_cost_per_invoice=1_000.0,
+        payment_delay_shock_days=0,
         seed=seed,
         financing_offers=offers,
     )

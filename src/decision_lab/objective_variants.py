@@ -1,3 +1,10 @@
+"""Cost-guarded objective variants (legacy experiment).
+
+Legacy v1 scoring (pre financing-terms-v2); superseded by
+policies.optimize_with_trace. Only the TReDS eligibility rule was updated to
+``treds_feasible`` so that candidates stay valid under the v2 simulator.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -5,7 +12,7 @@ from itertools import combinations
 
 from .behaviour import expected_payment_day
 from .models import ActionDecision, Invoice, Obligation, Scenario
-from .simulator import financing_terms
+from .simulator import financing_terms, treds_feasible
 
 
 DEFAULT_REMAINING_RISK_FRACTIONS = (0.0, 0.25, 0.5, 0.75, 1.0)
@@ -216,7 +223,7 @@ def cost_guarded_objectives(
     if any(not 0 <= fraction <= 1 for fraction in remaining_risk_fractions):
         raise ValueError("Remaining-risk fractions must be between 0 and 1")
 
-    eligible = [invoice for invoice in invoices if invoice.eligible_for_treds]
+    eligible = [invoice for invoice in invoices if treds_feasible(invoice, scenario)]
     expected_payment_days = {
         invoice.invoice_id: expected_payment_day(invoice, scenario)
         for invoice in invoices

@@ -37,8 +37,8 @@ def main() -> None:
         "dataset_version": "synthetic-demo-v1",
         "scenario_count": 1,
         "seed": scenario.seed,
-        "policy_version": "mvp-v2",
-        "model_version": "heuristic-payment-timing-v2",
+        "policy_version": "decision-lab-v3",
+        "model_version": "payment-timing-v2+financing-terms-v2",
         "scenario": scenario.model_dump(),
         "results": [
             {
@@ -59,16 +59,18 @@ def main() -> None:
     with output_file.open("x", encoding="utf-8") as handle:
         handle.write(json.dumps(report, indent=2, default=str))
 
-    print("MSME Receivables Decision Lab — MVP")
+    print("MSME Receivables Decision Lab - MVP (seed 42, amounts in INR)")
     print("=" * 50)
     for result in results:
         metrics = result.metrics
         print(
-            f"{result.policy:24s} "
+            f"{result.policy:30s} "
             f"min_cash={metrics.minimum_cash:,.0f} "
             f"shortfall_days={metrics.cash_shortfall_days:2d} "
             f"financing_cost={metrics.financing_cost:,.0f} "
-            f"financed={metrics.financed_amount:,.0f}"
+            f"follow_up_cost={metrics.follow_up_cost:,.0f} "
+            f"financed={metrics.financed_amount:,.0f} "
+            f"follow_ups={metrics.follow_up_invoice_count}"
         )
     print(f"Report written to {output_file}")
 

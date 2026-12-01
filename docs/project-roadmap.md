@@ -17,27 +17,28 @@
 - UI information architecture
 - MVP success criteria
 
-## Phase 2 — MVP simulation engine ✅ implementation complete; research gate open
+## Phase 2 — MVP simulation engine ✅ complete; implementation gate: GO (synthetic)
 
 - Canonical Python models
 - Synthetic dataset generator
 - Daily cash simulator
 - Payment-delay baseline
-- Six comparison policies
+- Four actions (wait, follow-up, TReDS, OD/other) with facility limits (financing-terms-v2)
+- Nine policies, including optimizer v2 and a finance-only ablation
 - Cash-flow metrics and daily cash curve
 - Automated regression tests
 - Reproducible single-scenario experiment
 - 500-scenario synthetic benchmark and failure-case analysis
 - Cost-aware objective comparison using expected cash-buffer deficit amount-days
 
-The implemented optimizer has been benchmarked against simple baselines on synthetic scenarios. Expected timing reflects the modeled late probability, and financing cost uses the same expected timing. On the timing-aligned 500-seed run, the optimizer had more realized shortfall days than the best baseline in 24 cases, while cases where it cost more than a comparable baseline fell to 60. These results are not evidence of performance on real SMEs.
+The pre-registered [implementation gate](implementation-gate-protocol.md) returned **GO** ([result](implementation-gate-result.md)): on 24 synthetic portfolios the calibrated optimizer had fewer shortfall days than all five baselines, at a higher total action cost than four of them. The criteria do not bound cost, and naive finance-everything policies also pass them (post-hoc check in the result's analyst notes), so the GO does not show cost efficiency. Follow-up planning was not exercised in that run (the ablation is uninformative). The registered optimizer uses the calibrated configuration (q 0.75, penalty rate 1.0). Earlier 500-scenario benchmark numbers are superseded by financing-terms-v2. None of these results is evidence of performance on real SMEs.
 
-## Phase 3 — API + web prototype 🔄 API implemented; web UI planned
+## Phase 3 — API + CSV prototype ✅ API and CSV done; web UI out of scope for this phase
 
-- FastAPI health, demo-generation, and policy-comparison routes are implemented.
-- A structured scenario API is implemented; file upload/import is not.
-- React + Tailwind UI is planned.
-- Receivables table, cash calendar, policy comparison screen, and evidence view are planned.
+- FastAPI health, demo-generation, policy-comparison, `/evidence` and `/compare-csv` routes are implemented.
+- CSV upload is done: receivables (with history rows and leakage-safe history derivation), obligations, financing and settings, sent as CSV text in JSON (`docs/csv-input-format.md`), plus the `experiments/run_decision_lab.py` CLI.
+- Evidence table and per-invoice counterfactuals are implemented.
+- A React + Tailwind UI (receivables table, cash calendar, comparison and evidence screens) is out of scope for this phase.
 
 ## Phase 4 — Realistic datasets 🔄 initial public dataset and modeling pipeline added
 
@@ -67,22 +68,23 @@ After validating the data contract and rolling baselines:
 
 ## Phase 6 — Advanced decision research
 
+- Implementation gate protocol v2 (next): a cost-bounded or cost-matched criterion, a "finance every feasible invoice" comparator, and portfolios where follow-up planning is actually exercised (see `docs/project-quality-review.md`)
 - Optimization formulation
 - Sensitivity analysis
 - Portfolio constraints
 - Financing-source comparisons
 - Small-invoice aggregation as a scenario
 
-## Phase 7 — AI explanation
+## Phase 7 — AI explanation 🔄 template explanations done
 
-- Grounded explanation over verified outputs
+- Grounded explanation over verified outputs: deterministic templates with an enforced number-grounding check and "Insufficient evidence" wording are done; an injected LLM paraphraser is supported and rejected when it adds ungrounded numbers (no live LLM).
 - Natural-language query
 - Traceability
 - Hallucination tests
 
 ## Phase 8 — Production hardening
 
-- CSV/Excel/database adapters with source data validation
+- Excel/database adapters with source data validation (simple CSV input exists)
 - Docker Compose
 - CI/CD
 - Security

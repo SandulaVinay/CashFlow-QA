@@ -82,7 +82,7 @@ def test_optimizer_returns_only_valid_actions():
     )
     actions = liquidity_cost_optimizer([invoice], [], s)
     assert actions[0].invoice_id == "INV-1"
-    assert actions[0].action in {"WAIT", "FINANCE_TREDS"}
+    assert actions[0].action in {"WAIT", "FOLLOW_UP", "FINANCE_TREDS", "FINANCE_OTHER"}
 
 
 def test_reproducibility_with_same_seed():
@@ -268,18 +268,25 @@ def test_hand_calculated_treds_advance_cost_and_residual_settlement():
         payment_days={invoice.invoice_id: 40},
     )
 
+    # financing-terms-v2: TReDS is without recourse. The discount runs over
+    # the due-day tenor (30 days) and the residual is released on the due
+    # day, independent of the buyer's realized payment day (40).
     advance = 980_000
-    interest = advance * 0.12 * 40 / 365
+    interest = advance * 0.12 * 30 / 365
     fees = 0.0
     residual = 20_000
     expected_day_zero_cash = 1_000_000 + advance - interest - fees
     expected_ending_cash = expected_day_zero_cash + residual
 
+    assert interest == pytest.approx(9_665.75, abs=0.01)
+    assert expected_day_zero_cash == pytest.approx(1_970_334.25, abs=0.01)
+    assert expected_ending_cash == pytest.approx(1_990_334.25, abs=0.01)
     assert result.cash_curve[0].financing_inflow == advance
     assert result.cash_curve[0].financing_cost == pytest.approx(interest + fees)
     assert result.cash_curve[0].closing_cash == pytest.approx(expected_day_zero_cash)
+    assert result.cash_curve[30].residual_release == residual
     assert result.cash_curve[40].collections == 0
-    assert result.cash_curve[40].residual_release == residual
+    assert result.cash_curve[40].residual_release == 0
     assert result.metrics.financed_amount == advance
     assert result.metrics.financing_interest == pytest.approx(interest)
     assert result.metrics.financing_fees == pytest.approx(fees)
@@ -318,33 +325,10 @@ def test_policy_comparison_passes_one_common_payment_realization(monkeypatch):
     assert received_payment_days[0] == build_realized_payment_days([invoice], s)
 
 
-def test_optimizer_scores_using_expected_payment_timing(monkeypatch):
-    import decision_lab.policies as policies
-
-    s = scenario()
-    invoice = Invoice(
-        invoice_id="NO-HINDSIGHT",
-        buyer_id="B1",
-        invoice_date=s.as_of_date - timedelta(days=1),
-        due_date=s.as_of_date + timedelta(days=20),
-        amount=800_000,
-        historical_avg_delay_days=10,
-        historical_delay_std_days=3,
-        historical_late_rate=0.9,
-    )
-    scored_payment_days = []
-    original_score = policies._expected_candidate_score
-
-    def capture_payment_days(*args, **kwargs):
-        scored_payment_days.append(args[4])
-        return original_score(*args, **kwargs)
-
-    monkeypatch.setattr(policies, "_expected_candidate_score", capture_payment_days)
-    liquidity_cost_optimizer([invoice], [], s)
-
-    expected = {invoice.invoice_id: expected_payment_day(invoice, s)}
-    assert scored_payment_days
-    assert all(payment_days == expected for payment_days in scored_payment_days)
+# test_optimizer_scores_using_expected_payment_timing was replaced (v0.2.0) by the
+# stronger no-hindsight tests in tests/test_policies.py:
+# test_policies_invariant_to_realization_seed, test_optimizer_plans_with_quantile_days
+# and test_optimizer_never_calls_realization.
 
 
 def test_fast_optimizer_score_matches_full_simulator():

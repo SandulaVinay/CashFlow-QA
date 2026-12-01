@@ -8,7 +8,11 @@ on:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,4 +44,10 @@ jobs:
           test -f research/existing-solutions.md
           test -f research/research-log.md
           test -f research/final-research-conclusion-2026-09-29.md
+          test -f docs/implementation-gate-protocol.md
+          test -f docs/implementation-gate-result.md
+          test -f docs/financing-model-assumptions.md
+          test -f docs/csv-input-format.md
+          test -f examples/receivables.csv
+          test -f experiments/run_implementation_gate.py
           echo "Repository structure OK"

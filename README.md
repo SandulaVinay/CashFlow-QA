@@ -2,6 +2,8 @@
 
 This repository is historically named **CashFlow-QA**. Its active project is the MSME Receivables Decision Lab, a research-grade simulator for comparing receivables decisions under cash-flow constraints.
 
+**Status (v0.2.0, 2026-12-01):** the research prototype is complete and merged to `main`. It has 154 passing tests and CI on Ubuntu and Windows. The implementation gate returned GO, with a cost caveat (see below). The next steps are a cost-bounded gate protocol v2, exercising follow-up planning, and validation on real data. See the [project quality review](docs/project-quality-review.md) and the [handoff](docs/CODEX_HANDOFF_MSME_RECEIVABLES_DECISION_LAB.md).
+
 ## What the project does
 
 The project helps answer:
@@ -12,11 +14,14 @@ It models invoices, operating obligations, opening cash, a minimum cash buffer, 
 
 ## Current implementation
 
-- Typed Pydantic finance and simulation models.
-- Seeded synthetic demo and benchmark scenario generation.
-- Daily cash-flow simulator with financing advances, modeled interest/fees, reserve releases, and cash metrics.
-- Six comparison policies: wait, largest-first, earliest-due-first, highest-delay-risk-first, cash-threshold, and optimizer.
-- FastAPI health, demo-generation, and policy-comparison endpoints.
+- Typed Pydantic finance and simulation models (version 0.2.0, policy version `decision-lab-v3`).
+- Daily cash-flow simulator with **four actions**: wait, follow-up (probabilistic success, optional cost, never before the due date), TReDS (without recourse, due-day tenor) and OD/other financing (with recourse, realized tenor), plus portfolio facility limits. See [Financing model assumptions](docs/financing-model-assumptions.md).
+- **Nine policies**: references `wait` and `follow_up_all`; baselines `largest_first`, `earliest_due_first` (oldest overdue first), `highest_delay_risk_first`, `cash_threshold` (reactive 30-day treasurer) and `follow_up_plus_largest_first`; the timing-aware `optimizer` (v2) and its `optimizer_finance_only` ablation. Both registered optimizers use the gate-calibrated configuration (risk quantile 0.75, shortfall penalty rate 1.0 a year), which is also the `OptimizerConfig()` default.
+- **Evidence table** (per action: financing cost, minimum cash, shortfall days, receivables accelerated) and per-invoice counterfactuals against the recommended plan.
+- **Grounded explanations**: deterministic templates whose every number is checked against engine facts; "Insufficient evidence" when buyer history is thin; an optional injected LLM paraphraser is rejected if it adds numbers. No LLM SDK.
+- **CSV input** for receivables (with leakage-safe buyer-history derivation), obligations, financing and settings; see [CSV input format](docs/csv-input-format.md) and `examples/`.
+- Paired out-of-sample evaluation (shortfall days, minimum cash, cost, unnecessary financing, liquidity gained, decision stability, shock sensitivity) and a pre-registered **implementation gate**.
+- FastAPI routes for the demo, structured comparison, evidence and CSV comparison.
 - Reproducible benchmarks, failure-case analysis, objective sensitivity experiments, and regression tests.
 - Timestamp-aware historical-data contract and rolling-origin payment-timing backtest.
 - A reproducible invoice-lateness classifier and days-late regressor using a chronological holdout.
@@ -25,20 +30,36 @@ The first public invoice data experiment uses the educational IBM Finance Factor
 
 The first exploratory classifier achieved ROC-AUC 0.854 on a chronological holdout; a days-late regressor achieved 2.19 days MAE versus a 2.29-day median baseline. These figures require reproduction from the exact downloaded CSV before publication and are not evidence of real-world generalization. The model excludes post-outcome columns and only uses prior invoices settled by each prediction date, but it assumes settlement information became observable on the settlement date because the source lacks recorded-at timestamps.
 
-The historical backtest validates payment timing only. It does not yet replay historical financing decisions or estimate counterfactual cash balances. The JSON contract and rolling-origin CLI exist, but source-specific CSV/Excel/database ingestion adapters, full cash-ledger reconciliation and production UI are still future work.
+## Implementation gate result
+
+The pre-registered gate ([protocol](docs/implementation-gate-protocol.md), [result](docs/implementation-gate-result.md)) returned **GO** (re-run after the tester and code-review fixes with the same protocol and seeds; identical numbers) on 24 synthetic 13-week portfolios (100 to 1,000 invoices) with 100 paired payment realizations each. Against all five baselines the calibrated optimizer had fewer cash-shortfall days (mean difference -8.1 to -21.8 days per realization, bootstrap CIs below zero) and passed the non-inferiority and consistency checks. It earned the GO through lower shortfall, not lower cost: it spent more than four of the five baselines (+63% to +316% total action cost) and financed more than strictly needed. The pre-registered criteria put no limit on cost once shortfall falls by at least a day; a post-hoc check on non-gate seeds (recorded in the result's analyst notes) found that naive "finance every feasible invoice" policies also meet every GO criterion, at even higher cost. The GO therefore shows lower shortfall than the five baselines, not cost efficiency. Follow-up was not exercised in this gate: every portfolio's follow-up success probability was below the planning quantile, so the optimizer planned no follow-ups and the finance-only ablation is uninformative. The CLI and API use the same calibrated optimizer configuration that earned the GO. The data are synthetic and drawn from the same model family the policies plan with, so the GO licenses further prototype work only; it is not evidence of real-world performance.
+
+The historical backtest validates payment timing only. It does not yet replay historical financing decisions or estimate counterfactual cash balances. The JSON contract and rolling-origin CLI exist. The decision lab accepts simple CSV files (below); source-specific Excel/database adapters, full cash-ledger reconciliation and a production UI are still future work.
 
 ## Run the prototype
 
-Install the project and test dependencies:
+Requires Python 3.11 or later. From the repository root, ideally inside a fresh virtual environment (`python -m venv .venv`, then activate it), install the project and test dependencies:
 
     python -m pip install -e ".[test]"
 
-Run the synthetic demo, benchmark, objective comparison and tests:
+Run the tests, the synthetic demo and the CSV decision lab (defaults to the synthetic files in `examples/`; replace `r.csv` and the other names with your own files):
 
+    pytest -q
     python experiments/run_mvp.py
+    python experiments/run_decision_lab.py
+    python experiments/run_decision_lab.py --receivables r.csv --obligations o.csv --financing f.csv --settings s.csv --base-policy optimizer --realizations 50
+
+Run the implementation gate (quick smoke run, or the official pre-registered command, about 3 minutes on a laptop):
+
+    python experiments/run_implementation_gate.py --quick
+    python experiments/run_implementation_gate.py --portfolio-sizes 100 250 500 1000 --portfolios-per-size 6 --realizations 100 --sensitivity-realizations 30 --sensitivity-shocks 7 15 30 --seed 20261201 --calibration-seed 20261101 --calibration-realizations 50 --risk-quantile-grid 0.5 0.75 0.9 --penalty-rate-grid 1 4 16 --bootstrap-resamples 5000 --write-decision-doc
+
+`--quick` only checks that the pipeline runs (two 30-invoice portfolios, five realizations). Its decision line, currently NO-GO, is not a gate result. The official command rewrites `docs/implementation-gate-result.md` (it keeps the run history and analyst notes).
+
+Generated reports go to `reports/` (git-ignored). Legacy benchmark scripts still run:
+
     python experiments/run_benchmark.py --scenario-count 500 --seed 20260930
     python experiments/run_objective_comparison.py --scenario-count 500 --seed 20260930
-    pytest -q
 
 Download the IBM Finance Factoring CSV from the [original Kaggle dataset page](https://www.kaggle.com/datasets/hhenry/finance-factoring-ibm-late-payment-histories), check its license/terms, and keep the raw file outside Git. Train the baseline and save a timestamped evaluation report plus model artifact:
 
@@ -63,8 +84,10 @@ Implemented routes:
 | `GET /health` | Check service status. |
 | `GET /generate-demo` | Get a reproducible synthetic demo scenario. |
 | `POST /compare` | Submit a structured scenario and compare selected policies. |
+| `POST /evidence` | Structured scenario plus `base_policy`: policy results, evidence table, per-invoice counterfactuals, grounded explanations and the optimizer trace. |
+| `POST /compare-csv` | The four CSV files as text in a JSON body; same response as `/evidence` plus ingestion warnings. Ingestion errors return HTTP 400 with every row error. |
 
-The API does not accept file uploads. Its `/docs` page is generated API reference, not a product web interface.
+CSV content is sent as JSON strings (no multipart upload). The `/docs` page is generated API reference, not a product web interface.
 
 ## Repository guide
 
@@ -72,8 +95,14 @@ The API does not accept file uploads. Its `/docs` page is generated API referenc
 - `src/decision_lab/models.py` — domain and simulation result contracts.
 - `src/decision_lab/data.py` — synthetic demo and benchmark generators.
 - `src/decision_lab/behaviour.py` — payment-timing and risk heuristics.
-- `src/decision_lab/policies.py` — baseline policies and liquidity-cost optimizer.
-- `src/decision_lab/simulator.py` — financing calculations and daily cash ledger.
+- `src/decision_lab/policies.py` — reference, baseline and optimizer v2 policies.
+- `src/decision_lab/simulator.py` — action cash flows (single source of truth), financing terms and daily cash ledger.
+- `src/decision_lab/evaluation.py` — paired realizations and evaluation metrics.
+- `src/decision_lab/gate.py` — implementation gate (calibration, criteria, report).
+- `src/decision_lab/evidence.py`, `explain.py`, `report.py` — evidence table, counterfactuals, grounded explanations and the shared response builder.
+- `src/decision_lab/ingest.py` — CSV ingestion.
+- `experiments/run_implementation_gate.py`, `experiments/run_decision_lab.py` — gate and CSV decision-lab CLIs.
+- `examples/` — synthetic example CSV inputs.
 - `src/decision_lab/historical.py` — timestamp-aware historical data contract.
 - `src/decision_lab/rolling_backtest.py` — leakage-aware rolling-origin backtest.
 - `experiments/train_payment_baseline.py` — chronological invoice-payment model training.
@@ -81,7 +110,7 @@ The API does not accept file uploads. Its `/docs` page is generated API referenc
 - `experiments/run_benchmark.py` — multi-scenario policy benchmark.
 - `experiments/run_objective_comparison.py` — cost-aware objective sensitivity.
 - `experiments/analyze_benchmark.py` — benchmark failure-case analysis.
-- `tests/test_simulator.py`, `tests/test_historical_backtest.py`, and `tests/test_payment_training.py` — finance, schema, leakage, and model-training tests.
+- `tests/` — simulator, financing model, policies, evaluation, gate, evidence/explanations, ingestion, API, historical-data and model-training tests.
 - `docs/` — architecture, product design, roadmap, calculation validation and data documentation.
 - `research/` — problem statement, market scan, and research conclusions.
 
@@ -91,6 +120,10 @@ The API does not accept file uploads. Its `/docs` page is generated API referenc
 - [Product design and proposed workflow](docs/product-design.md)
 - [Project roadmap](docs/project-roadmap.md)
 - [Calculation validation and benchmark findings](docs/calculation-validation-report.md)
+- [Financing model assumptions](docs/financing-model-assumptions.md)
+- [CSV input format](docs/csv-input-format.md)
+- [Implementation gate protocol](docs/implementation-gate-protocol.md) and [result](docs/implementation-gate-result.md)
+- [Project quality review (v0.2.0 sign-off)](docs/project-quality-review.md)
 - [Historical data contract and rolling backtest](docs/historical-data-contract.md)
 - [Public invoice dataset experiment and model metrics](docs/public-invoice-data-experiment.md)
 - [Research conclusion](research/final-research-conclusion-2026-09-29.md)

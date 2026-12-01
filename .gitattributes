@@ -1,0 +1,11 @@
+# Consistent LF line endings in the repository and in checkouts, so that the
+# gate's source and protocol fingerprints do not depend on the platform.
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.txt text eol=lf

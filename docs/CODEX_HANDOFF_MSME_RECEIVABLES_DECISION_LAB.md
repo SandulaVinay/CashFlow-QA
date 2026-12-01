@@ -1,5 +1,50 @@
 # CODEX HANDOFF — MSME RECEIVABLES DECISION LAB
 
+> ## Status update — 2026-12-01 (v0.2.0, merged to `main`)
+>
+> **Read this block first.** Sections 1–38 below are the original handoff from the MVP stage (PR #4). Where they describe "current" code, limitations, branches or tasks, this block supersedes them.
+>
+> **What is now done** (see [project quality review](project-quality-review.md) for the full scorecard):
+> - The validation milestone in section 35 is complete. The 13 limitations in section 14 are fixed or documented in [financing model assumptions](financing-model-assumptions.md).
+> - **Engine.** Four actions with distinct cash-flow semantics, all from one source of truth (`simulator.action_cash_flows` / `action_effect`):
+>   - WAIT;
+>   - FOLLOW_UP: probabilistic success, optional cost, never before the due date;
+>   - FINANCE_TREDS: without recourse, discount and residual on the due day;
+>   - FINANCE_OTHER/OD: with recourse, repaid at realized collection, interest over the realized tenor.
+>
+>   Portfolio facility limits apply. Ending cash is also reported net of OD still outstanding at the horizon.
+> - **Policies.** Nine, in `policies.POLICIES`:
+>   - references: `wait`, `follow_up_all`;
+>   - baselines: `largest_first`, `earliest_due_first`, `highest_delay_risk_first`, `cash_threshold` (now a distinct reactive 30-day rule), `follow_up_plus_largest_first`;
+>   - the timing-aware, deficit-targeted greedy `optimizer` v2 (with pruning), and `optimizer_finance_only`.
+>
+>   Both optimizers use the gate-calibrated configuration (q = 0.75, shortfall penalty rate 1.0/yr). The optimizer plans on quantile payment days only; tests enforce no hindsight.
+> - **Evaluation, evidence and explanations.**
+>   - Paired evaluation (`evaluation.py`) and the evidence table with per-invoice counterfactuals (`evidence.py`).
+>   - Grounded template explanations with "Insufficient evidence" (`explain.py`). An optional LLM paraphrase is rejected if it adds or alters numbers.
+>   - CSV ingestion with leakage-safe buyer history (`ingest.py`, `examples/`).
+>   - CLI `experiments/run_decision_lab.py`; API routes `/evidence` and `/compare-csv`.
+> - **Implementation gate.**
+>   - Pre-registered in [protocol](implementation-gate-protocol.md); run with `experiments/run_implementation_gate.py`.
+>   - **Result: GO** ([result](implementation-gate-result.md)), with caveats. The optimizer had 8–22 fewer shortfall days per realization than every baseline, but cost +63% to +316% more than four of the five.
+>   - The criteria do not bound cost, and naive "finance everything" policies also pass.
+>   - Follow-up planning was never exercised, because success probabilities (0.3–0.7) were below q = 0.75.
+>   - The data is synthetic and comes from the same model family the policies plan with.
+> - **Quality.** 154 tests pass. CI covers Ubuntu and Windows. `tzdata` is declared. `.gitattributes` normalises line endings, and gate fingerprints hash LF-normalised bytes.
+> - **How it was built.** A planner → plan reviewer → developer → tester → code reviewer → manager pipeline. The implementation contract is [completion-plan.md](completion-plan.md).
+>
+> **Immediate next tasks** (these replace section 33):
+> 1. **Gate protocol v2.** Add a cost-bounded or cost-matched criterion and a "finance every feasible invoice" comparator. Pre-register it before any run. Do not edit v1.
+> 2. **Exercise follow-up planning.** Use a follow-up success range that overlaps the planning quantile, so the finance-only ablation becomes informative.
+> 3. **Real-data validation.** Replay the policies on owner-approved historical data ([historical data contract](historical-data-contract.md)) with cash-ledger reconciliation.
+> 4. **Smaller items.**
+>    - Count open overdue invoices in buyer history.
+>    - Close the numeric-id grounding edge case in explanations.
+>    - Remove the duplicated `financing_terms` formulas used by legacy `objective_variants`.
+>    - Normalise the repeated RBI URL path in the research docs.
+>
+> Any change under `src/decision_lab/` that affects gate code paths needs a gate re-run, or a note in the result doc's run history.
+
 ## 0. Purpose of this file
 
 You are taking over an active research and engineering project. Do not treat this as a greenfield request.
@@ -979,17 +1024,15 @@ For material model/formula changes:
 - update documentation;
 - record why the change was made.
 
-Current branch:
-feature/msme-decision-lab-mvp
-
-Current PR:
-#4
+Status (2026-12-01): the stacked PRs #4, #5 and #7 and the completion branch `feat/decision-lab-completion` are merged into `main`. Start new work from `main` on a fresh feature branch.
 
 Do not casually merge to main.
 
 ---
 
 # 33. Immediate task for Codex
+
+> Completed (2026-12-01). The current next tasks are in the status update at the top of this file. The original sequence is kept for history.
 
 Do not start with React.
 
@@ -1054,17 +1097,19 @@ Only after benchmark evidence:
 
 All must be true:
 
-[ ] environment installs
-[ ] tests pass
-[ ] demo experiment runs
-[ ] financing formula has a hand-calculated validation
-[ ] cash roll-forward has exact tests
-[ ] common payment realization is verified
-[ ] optimizer has no hindsight leakage
-[ ] 500+ benchmark scenarios run reproducibly
-[ ] baseline comparison report exists
-[ ] failure cases are documented
-[ ] every model/formula change has a written reason
+[x] environment installs
+[x] tests pass
+[x] demo experiment runs
+[x] financing formula has a hand-calculated validation
+[x] cash roll-forward has exact tests
+[x] common payment realization is verified
+[x] optimizer has no hindsight leakage
+[x] 500+ benchmark scenarios run reproducibly
+[x] baseline comparison report exists
+[x] failure cases are documented
+[x] every model/formula change has a written reason
+
+All met as of v0.2.0 (2026-12-01). Evidence: [calculation validation report](calculation-validation-report.md), [implementation gate result](implementation-gate-result.md), [project quality review](project-quality-review.md).
 
 ---
 

@@ -46,45 +46,34 @@
                           Experiment Runner               Evidence Report
 ~~~
 
-## 3. Modules
+## 3. Modules (as implemented, v0.2.0)
 
-### `decision_lab.models`
+| Module | Responsibility |
+|---|---|
+| `decision_lab.models` | Typed Pydantic models: invoices (with optional `history_invoice_count`), obligations, financing offers (per-invoice `max_amount`, optional portfolio `facility_limit`), scenarios (follow-up success probability and cost), actions, daily cash points and metrics. |
+| `decision_lab.behaviour` | Payment-timing heuristics: `due_day`, `expected_payment_day`, `quantile_payment_day`, `realized_payment_day` (synthetic draws), `follow_up_succeeds` (stable SHA-256 draw), `payment_delay_risk`. |
+| `decision_lab.simulator` | The single source of truth for action cash flows (`action_effect` / `action_cash_flows`), TReDS feasibility, facility-limit validation and the daily cash ledger (`simulate`, with a metrics-only fast path). See `docs/financing-model-assumptions.md`. |
+| `decision_lab.policies` | Nine registered policies (`POLICIES`): `wait`, `follow_up_all`, `largest_first`, `earliest_due_first`, `highest_delay_risk_first`, `cash_threshold` (30-day reactive), `follow_up_plus_largest_first`, `optimizer` and `optimizer_finance_only`. Optimizer v2 (`optimize_with_trace`) is a timing-aware, deficit-targeted greedy over all four actions with pruning; it plans on quantile payment days and returns a trace. |
+| `decision_lab.engine` | `compare_policies`: decide with each policy and replay all on one common payment realization. |
+| `decision_lab.evaluation` | Paired out-of-sample evaluation: `sample_realization` (with unmodeled buyer and portfolio shocks), `evaluate_on_realization` (shortfall, minimum cash, costs, unnecessary financing, liquidity gained), `decision_stability`. |
+| `decision_lab.gate` | Implementation gate: held-out calibration, paired main run, sensitivity, bootstrap and the pre-registered GO/NO-GO/INVALID rule (`evaluate_gate_criteria`), markdown rendering. |
+| `decision_lab.evidence` | Evidence table (one row per uniform action) and per-invoice counterfactuals against the recommended plan. |
+| `decision_lab.explain` | Deterministic, number-grounded explanation templates, the "Insufficient evidence" rule and an optional injected LLM paraphraser that is rejected if it adds ungrounded numbers. No LLM SDK. |
+| `decision_lab.ingest` | CSV ingestion for receivables (with leakage-safe history derivation), obligations, financing and settings. See `docs/csv-input-format.md`. |
+| `decision_lab.report` | `build_evidence_response`, shared by the CLI and the API. |
+| `decision_lab.data` | Synthetic generators: `generate_demo`, `generate_benchmark_case`, `generate_gate_portfolio`. |
+| `decision_lab.objective_variants` | Legacy v1 cost-guarded objectives (superseded by `optimize_with_trace`). |
+| `decision_lab.historical`, `decision_lab.rolling_backtest` | Historical data contract and rolling-origin payment-timing backtest. |
+| `api` | FastAPI routes (section 5). |
+| `experiments` | CLIs: `run_implementation_gate.py`, `run_decision_lab.py`, `run_mvp.py`, `run_benchmark.py`, `analyze_benchmark.py`, `run_objective_comparison.py`, `run_historical_backtest.py`, `train_payment_baseline.py`. |
 
-Typed domain models for invoices, obligations, financing offers, scenarios, actions, daily cash positions, and policy results.
-
-### `decision_lab.simulator`
-
-Pure deterministic cash-flow simulation.
-
-### `decision_lab.behaviour`
-
-Payment timing estimation from historical invoice behaviour.
-
-### `decision_lab.policies`
-
-Decision policies: largest-first, earliest-due-first, highest-risk-first, cash-threshold, optimizer.
-
-### `decision_lab.metrics`
-
-Common evaluation metrics.
-
-### `decision_lab.data`
-
-Synthetic/reference data generation and CSV loading.
-
-### `api`
-
-FastAPI endpoints for health, scenario simulation, policy comparison and demo generation.
-
-### `experiments`
-
-Reproducible experiments and benchmark reports.
+There is no separate `metrics` module; metrics are computed by `simulator.simulate` and `evaluation`.
 
 ## 4. Canonical data contracts
 
 ### Invoice
 
-invoice_id, buyer_id, invoice_date, due_date, amount, historical_avg_delay_days, historical_delay_std_days, historical_late_rate, eligible_for_treds.
+invoice_id, buyer_id, invoice_date, due_date, amount, historical_avg_delay_days, historical_delay_std_days, historical_late_rate, eligible_for_treds, history_invoice_count (optional).
 
 ### Obligation
 
@@ -92,31 +81,25 @@ date, category, amount.
 
 ### FinancingOffer
 
-source, annual_rate, fee_rate, advance_rate, max_amount.
+source (TReDS, OD, OTHER), annual_rate, fee_rate, advance_rate, max_amount, facility_limit (optional).
 
 ### Scenario
 
-opening_cash, minimum_cash_buffer, horizon_days, payment_delay_shock, follow_up_acceleration_days, financing_offers, seed.
+as_of_date, opening_cash, minimum_cash_buffer, horizon_days, follow_up_acceleration_days, follow_up_success_probability, follow_up_cost_per_invoice, payment_delay_shock_days, seed, financing_offers.
 
-## 5. API design
+CSV equivalents are documented in `docs/csv-input-format.md`.
 
-### `GET /health`
+## 5. API design (implemented routes)
 
-Returns service health.
+| Route | Purpose |
+|---|---|
+| `GET /health` | Service status. |
+| `GET /generate-demo` | Reproducible synthetic demo (invoices, obligations, scenario). |
+| `POST /compare` | Structured scenario (JSON) and an optional policy list; returns per-policy results with cash curves. |
+| `POST /evidence` | Same input plus `base_policy` and `max_counterfactual_invoices`; returns policy results, the planning view, the evidence table, per-invoice counterfactuals, grounded explanations and the optimizer trace. |
+| `POST /compare-csv` | The four CSV files as text in a JSON body; returns the `/evidence` response plus `ingestion_warnings`. Ingestion errors return HTTP 400 with the aggregated error list. |
 
-### `POST /simulate`
-
-Runs one policy against one scenario.
-
-### `POST /compare`
-
-Runs multiple policies against the same scenario.
-
-### `POST /generate-demo`
-
-Returns a reproducible demo dataset and scenario.
-
-Later: `POST /upload`, `POST /validate`, `POST /experiments/run`.
+There is no `/simulate` route and no multipart file upload; CSV content is sent as JSON strings.
 
 ## 6. Reproducibility
 
