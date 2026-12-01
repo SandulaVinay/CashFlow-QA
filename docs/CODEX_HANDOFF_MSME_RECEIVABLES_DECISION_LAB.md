@@ -33,9 +33,18 @@
 > - **Quality.** 154 tests pass. CI covers Ubuntu and Windows. `tzdata` is declared. `.gitattributes` normalises line endings, and gate fingerprints hash LF-normalised bytes.
 > - **How it was built.** A planner → plan reviewer → developer → tester → code reviewer → manager pipeline. The implementation contract is [completion-plan.md](completion-plan.md).
 >
+> **Gate protocol v2: done (2026-12-01). Result: NO-GO.**
+> - [Protocol](implementation-gate-protocol-v2.md), [result](implementation-gate-result-v2.md); command `python experiments/run_implementation_gate.py --protocol v2 --write-decision-doc`.
+> - What v2 changed: shortfalls priced at 36% a year (robustness checks at 24% and 60%), two "finance everything" comparators, a follow-up success range of U(0.40, 0.95), and fresh seeds.
+> - Where the optimizer won: lower total economic cost than both over-financing policies, `follow_up_plus_largest_first` and `earliest_due_first`.
+> - Where it was not shown to win: against `largest_first`, `highest_delay_risk_first` and `cash_threshold` (CI crosses zero; it loses at the 24% price against the last two).
+> - Follow-up was exercised in 6 of 24 portfolios and raised cost. The finance-only ablation passed 6 of 7.
+> - The v1 criteria also fail on the v2 pairs.
+> - v1 code paths are unchanged and were verified identical. The over-financing comparators live in `policies.OVERFINANCING_POLICIES`, not in `POLICIES`.
+>
 > **Immediate next tasks** (these replace section 33):
-> 1. **Gate protocol v2.** Add a cost-bounded or cost-matched criterion and a "finance every feasible invoice" comparator. Pre-register it before any run. Do not edit v1.
-> 2. **Exercise follow-up planning.** Use a follow-up success range that overlaps the planning quantile, so the finance-only ablation becomes informative.
+> 1. **Gate protocol v3: follow-up discipline.** Pre-register first. Two options: accept follow-ups only when they relieve a planned breach, and prune them like financing; or promote the finance-only optimizer to the primary policy. Then re-test against all seven v2 comparators on fresh seeds. Do not edit v1 or v2.
+> 2. **Weekly re-decisions.** Test whether re-planning inside the 13 weeks closes the gap with the simple gap-sized baselines.
 > 3. **Real-data validation.** Replay the policies on owner-approved historical data ([historical data contract](historical-data-contract.md)) with cash-ledger reconciliation.
 > 4. **Smaller items.**
 >    - Count open overdue invoices in buyer history.

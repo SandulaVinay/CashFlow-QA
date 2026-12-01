@@ -2,7 +2,12 @@
 
 This repository is historically named **CashFlow-QA**. Its active project is the MSME Receivables Decision Lab, a research-grade simulator for comparing receivables decisions under cash-flow constraints.
 
-**Status (v0.2.0, 2026-12-01):** the research prototype is complete and merged to `main`. It has 154 passing tests and CI on Ubuntu and Windows. The implementation gate returned GO, with a cost caveat (see below). The next steps are a cost-bounded gate protocol v2, exercising follow-up planning, and validation on real data. See the [project quality review](docs/project-quality-review.md) and the [handoff](docs/CODEX_HANDOFF_MSME_RECEIVABLES_DECISION_LAB.md).
+**Status (2026-12-01):** the v0.2.0 research prototype is complete and merged to `main`, with CI on Ubuntu and Windows.
+
+- **Gate v1** returned GO on shortfall days, with a cost caveat.
+- **Gate v2 (cost-bounded)** returned **NO-GO**. The optimizer is far cheaper in total economic cost than policies that finance everything, but it is not reliably cheaper than the simple gap-sized financing baselines. Its follow-up planning raised cost.
+
+The next steps are restricting follow-ups (gate v3) and validation on real data. See the [v2 result](docs/implementation-gate-result-v2.md), the [project quality review](docs/project-quality-review.md) and the [handoff](docs/CODEX_HANDOFF_MSME_RECEIVABLES_DECISION_LAB.md).
 
 ## What the project does
 
@@ -34,6 +39,22 @@ The first exploratory classifier achieved ROC-AUC 0.854 on a chronological holdo
 
 The pre-registered gate ([protocol](docs/implementation-gate-protocol.md), [result](docs/implementation-gate-result.md)) returned **GO** (re-run after the tester and code-review fixes with the same protocol and seeds; identical numbers) on 24 synthetic 13-week portfolios (100 to 1,000 invoices) with 100 paired payment realizations each. Against all five baselines the calibrated optimizer had fewer cash-shortfall days (mean difference -8.1 to -21.8 days per realization, bootstrap CIs below zero) and passed the non-inferiority and consistency checks. It earned the GO through lower shortfall, not lower cost: it spent more than four of the five baselines (+63% to +316% total action cost) and financed more than strictly needed. The pre-registered criteria put no limit on cost once shortfall falls by at least a day; a post-hoc check on non-gate seeds (recorded in the result's analyst notes) found that naive "finance every feasible invoice" policies also meet every GO criterion, at even higher cost. The GO therefore shows lower shortfall than the five baselines, not cost efficiency. Follow-up was not exercised in this gate: every portfolio's follow-up success probability was below the planning quantile, so the optimizer planned no follow-ups and the finance-only ablation is uninformative. The CLI and API use the same calibrated optimizer configuration that earned the GO. The data are synthetic and drawn from the same model family the policies plan with, so the GO licenses further prototype work only; it is not evidence of real-world performance.
 
+### Gate protocol v2 (cost-bounded): NO-GO
+
+[Protocol v2](docs/implementation-gate-protocol-v2.md) was pre-registered before any v2 run; the [result](docs/implementation-gate-result-v2.md) is NO-GO.
+
+- **What changed from v1:**
+  - Shortfalls are priced (J = action cost + 36% a year on rupee-days below the buffer, with robustness checks at 24% and 60%).
+  - Two "finance everything" comparators were added.
+  - Follow-up success probabilities were widened so follow-up is actually planned.
+  - The run used fresh seeds.
+- **Where the optimizer won.** It had lower total economic cost than both over-financing policies (by about INR 0.6M–1.3M per realization), than `follow_up_plus_largest_first` and than `earliest_due_first`.
+- **Where it was not shown to win.** Against `largest_first`, `highest_delay_risk_first` and `cash_threshold`, the confidence interval crosses zero, and against two of them it loses at the 24% price.
+- **Follow-up and the ablation.** Follow-up planning added cost. The finance-only ablation passed against 6 of 7 comparators.
+- **v1 on fresh seeds.** The v1 criteria applied to the v2 pairs also give NO-GO, so the v1 GO did not replicate on fresh seeds.
+
+The optimizer reduces shortfall days reliably, but it is not shown to be cost-efficient against simple financing baselines. Further optimizer work needs a new pre-registered protocol.
+
 The historical backtest validates payment timing only. It does not yet replay historical financing decisions or estimate counterfactual cash balances. The JSON contract and rolling-origin CLI exist. The decision lab accepts simple CSV files (below); source-specific Excel/database adapters, full cash-ledger reconciliation and a production UI are still future work.
 
 ## Run the prototype
@@ -53,6 +74,11 @@ Run the implementation gate (quick smoke run, or the official pre-registered com
 
     python experiments/run_implementation_gate.py --quick
     python experiments/run_implementation_gate.py --portfolio-sizes 100 250 500 1000 --portfolios-per-size 6 --realizations 100 --sensitivity-realizations 30 --sensitivity-shocks 7 15 30 --seed 20261201 --calibration-seed 20261101 --calibration-realizations 50 --risk-quantile-grid 0.5 0.75 0.9 --penalty-rate-grid 1 4 16 --bootstrap-resamples 5000 --write-decision-doc
+
+Gate protocol v2 has a fixed configuration. Configuration flags are rejected; the official run writes `docs/implementation-gate-result-v2.md`:
+
+    python experiments/run_implementation_gate.py --protocol v2 --quick
+    python experiments/run_implementation_gate.py --protocol v2 --write-decision-doc
 
 `--quick` only checks that the pipeline runs (two 30-invoice portfolios, five realizations). Its decision line, currently NO-GO, is not a gate result. The official command rewrites `docs/implementation-gate-result.md` (it keeps the run history and analyst notes).
 
@@ -123,6 +149,7 @@ CSV content is sent as JSON strings (no multipart upload). The `/docs` page is g
 - [Financing model assumptions](docs/financing-model-assumptions.md)
 - [CSV input format](docs/csv-input-format.md)
 - [Implementation gate protocol](docs/implementation-gate-protocol.md) and [result](docs/implementation-gate-result.md)
+- [Implementation gate protocol v2 (cost-bounded)](docs/implementation-gate-protocol-v2.md) and [result](docs/implementation-gate-result-v2.md)
 - [Project quality review (v0.2.0 sign-off)](docs/project-quality-review.md)
 - [Historical data contract and rolling backtest](docs/historical-data-contract.md)
 - [Public invoice dataset experiment and model metrics](docs/public-invoice-data-experiment.md)
