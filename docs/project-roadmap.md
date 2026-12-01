@@ -68,7 +68,8 @@ After validating the data contract and rolling baselines:
 
 ## Phase 6 — Advanced decision research
 
-- Implementation gate protocol v2 (next): a cost-bounded or cost-matched criterion, a "finance every feasible invoice" comparator, and portfolios where follow-up planning is actually exercised (see `docs/project-quality-review.md`)
+- Implementation gate protocol v2: done, **NO-GO** ([protocol](implementation-gate-protocol-v2.md), [result](implementation-gate-result-v2.md)). The optimizer beats over-financing but is not shown to be cheaper than the simple gap-sized baselines; follow-up planning raised cost.
+- Implementation gate protocol v3 (next): follow-up discipline (breach-linked, pruned follow-ups or the finance-only optimizer as primary), pre-registered on fresh seeds
 - Optimization formulation
 - Sensitivity analysis
 - Portfolio constraints

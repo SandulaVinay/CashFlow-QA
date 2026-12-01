@@ -649,3 +649,59 @@ POLICIES: dict[str, PolicyFn] = {
 }
 
 OPTIMIZER_POLICIES = ("optimizer", "optimizer_finance_only")
+
+
+# ---------------------------------------------------------------------------
+# Over-financing comparators (implementation gate protocol v2)
+# ---------------------------------------------------------------------------
+
+
+def finance_all_feasible(invoices, obligations, scenario):
+    """Naive over-financing comparator: finance every invoice the facilities allow.
+
+    Visits invoices by amount descending (ties by ``invoice_id``) and finances
+    each with :func:`choose_financing` (TReDS when feasible, else OD, else
+    OTHER, within facility limits). No gap test. Gate protocol v2 only.
+    """
+    tracker = FacilityTracker(scenario)
+    chosen: dict[str, ActionDecision] = {}
+    for invoice in sorted(invoices, key=lambda i: (-i.amount, i.invoice_id)):
+        action = choose_financing(invoice, scenario, tracker)
+        if action is not None:
+            chosen[invoice.invoice_id] = action
+    return [
+        chosen.get(i.invoice_id, ActionDecision(invoice_id=i.invoice_id, action="WAIT"))
+        for i in invoices
+    ]
+
+
+def treds_all_feasible(invoices, obligations, scenario):
+    """Naive over-financing comparator: TReDS on every TReDS-feasible invoice.
+
+    Invoices are visited by amount descending (ties by ``invoice_id``) so a
+    TReDS facility limit, if any, is consumed deterministically. No gap test.
+    Gate protocol v2 only.
+    """
+    tracker = FacilityTracker(scenario)
+    chosen: dict[str, ActionDecision] = {}
+    if _offer(scenario, "TReDS") is not None:
+        for invoice in sorted(invoices, key=lambda i: (-i.amount, i.invoice_id)):
+            if not treds_feasible(invoice, scenario):
+                continue
+            advance = advance_amount(invoice, scenario, "TReDS")
+            if tracker.can_draw("TReDS", advance):
+                tracker.draw("TReDS", advance)
+                chosen[invoice.invoice_id] = ActionDecision(
+                    invoice_id=invoice.invoice_id, action="FINANCE_TREDS", financing_source="TReDS"
+                )
+    return [
+        chosen.get(i.invoice_id, ActionDecision(invoice_id=i.invoice_id, action="WAIT"))
+        for i in invoices
+    ]
+
+
+# Kept out of POLICIES on purpose: they are gate comparators, not recommendations.
+OVERFINANCING_POLICIES: dict[str, PolicyFn] = {
+    "finance_all_feasible": finance_all_feasible,
+    "treds_all_feasible": treds_all_feasible,
+}

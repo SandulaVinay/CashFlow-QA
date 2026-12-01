@@ -27,13 +27,51 @@ from decision_lab.gate import (  # noqa: E402
     MODEL_VERSION,
     POLICY_VERSION,
     GateConfig,
+    gate_config_v2,
     quick_gate_config,
+    quick_gate_config_v2,
     render_gate_markdown,
     run_gate,
 )
 
 PROTOCOL_PATH = ROOT / "docs" / "implementation-gate-protocol.md"
 RESULT_PATH = ROOT / "docs" / "implementation-gate-result.md"
+PROTOCOL_V2_PATH = ROOT / "docs" / "implementation-gate-protocol-v2.md"
+RESULT_V2_PATH = ROOT / "docs" / "implementation-gate-result-v2.md"
+
+
+def protocol_path_for(protocol: str) -> Path:
+    """Resolved at call time so tests can redirect the module-level paths."""
+    return PROTOCOL_V2_PATH if protocol == "v2" else PROTOCOL_PATH
+
+
+def result_path_for(protocol: str) -> Path:
+    """Resolved at call time so tests can redirect the module-level paths."""
+    return RESULT_V2_PATH if protocol == "v2" else RESULT_PATH
+CONFIG_FLAGS = (
+    "portfolio_sizes",
+    "portfolios_per_size",
+    "realizations",
+    "sensitivity_realizations",
+    "sensitivity_shocks",
+    "seed",
+    "calibration_seed",
+    "calibration_realizations",
+    "risk_quantile_grid",
+    "penalty_rate_grid",
+    "bootstrap_resamples",
+)
+
+
+def _shown(path: Path) -> str:
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def official_config(protocol: str) -> GateConfig:
+    return gate_config_v2() if protocol == "v2" else GateConfig()
 
 
 def git_commit() -> str | None:
@@ -108,6 +146,9 @@ def compose_decision_doc(markdown: str, history_entry: str, previous: str | None
 
 
 def build_config(args: argparse.Namespace) -> GateConfig:
+    if args.protocol == "v2":
+        # v2 is fixed by its protocol; custom configuration flags are rejected in parse_args.
+        return quick_gate_config_v2() if args.quick else gate_config_v2()
     if args.quick:
         return quick_gate_config()
     defaults = GateConfig()
@@ -147,6 +188,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--risk-quantile-grid", type=float, nargs="+")
     parser.add_argument("--penalty-rate-grid", type=float, nargs="+")
     parser.add_argument("--bootstrap-resamples", type=int)
+    parser.add_argument(
+        "--protocol",
+        choices=("v1", "v2"),
+        default="v1",
+        help="gate protocol: v1 (docs/implementation-gate-protocol.md) or v2 (cost-bounded, "
+        "docs/implementation-gate-protocol-v2.md); v2 accepts no configuration flags",
+    )
     parser.add_argument("--quick", action="store_true", help="tiny smoke configuration; never writes the decision doc")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "reports" / "implementation-gate")
     parser.add_argument("--write-decision-doc", action="store_true")
@@ -158,31 +206,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.quick and args.write_decision_doc:
         parser.error("--quick never writes the decision doc; drop --write-decision-doc")
+    if args.protocol == "v2":
+        given = [flag for flag in CONFIG_FLAGS if getattr(args, flag) is not None]
+        if given:
+            parser.error(
+                "--protocol v2 is fixed by docs/implementation-gate-protocol-v2.md; drop "
+                + ", ".join("--" + flag.replace("_", "-") for flag in given)
+            )
+        if args.force:
+            parser.error("--force is not allowed with --protocol v2")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.write_decision_doc and not PROTOCOL_PATH.exists():
+    protocol_path = protocol_path_for(args.protocol)
+    result_path = result_path_for(args.protocol)
+    if args.write_decision_doc and not protocol_path.exists():
         print(
-            "ERROR: docs/implementation-gate-protocol.md does not exist. The protocol must be "
+            f"ERROR: {_shown(protocol_path)} does not exist. The protocol must be "
             "written to disk before an official gate run (--write-decision-doc). Aborting."
         )
         return 2
 
     config = build_config(args)
-    if args.write_decision_doc and config != GateConfig() and not args.force:
+    official = official_config(args.protocol)
+    if args.write_decision_doc and config != official and not args.force:
         print(
             "ERROR: --write-decision-doc requires the official protocol configuration "
-            "(see docs/implementation-gate-protocol.md). This configuration differs; "
+            f"(see {_shown(protocol_path)}). This configuration differs; "
             "pass --force to overwrite the decision doc anyway. Aborting."
         )
         return 2
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     mode = "quick" if args.quick else "custom"
-    if not args.quick and config == GateConfig():
+    if not args.quick and config == official:
         mode = "official"
-    experiment_id = f"gate-{mode}-seed-{config.seed}-{timestamp}"
+    prefix = "gate-v2" if args.protocol == "v2" else "gate"
+    experiment_id = f"{prefix}-{mode}-seed-{config.seed}-{timestamp}"
     metadata = {
         "experiment_id": experiment_id,
         "mode": mode,
@@ -190,7 +251,8 @@ def main(argv: list[str] | None = None) -> int:
         "commit_sha": git_commit(),
         "working_tree_dirty": git_worktree_dirty(),
         "source_sha256": source_fingerprint(),
-        "protocol_sha256": file_sha256(PROTOCOL_PATH),
+        "protocol_version": args.protocol,
+        "protocol_sha256": file_sha256(protocol_path),
         "policy_version": POLICY_VERSION,
         "model_version": MODEL_VERSION,
         "command": " ".join(["python", "experiments/run_implementation_gate.py", *(argv if argv is not None else sys.argv[1:])]),
@@ -225,17 +287,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Outputs: {out_dir}")
 
     if args.write_decision_doc:
-        previous = RESULT_PATH.read_text(encoding="utf-8") if RESULT_PATH.exists() else None
+        previous = result_path.read_text(encoding="utf-8") if result_path.exists() else None
         entry = (
             f"- {timestamp}: `{metadata['command']}` -> {result.decision.decision} "
             f"(runtime {total:.0f} s, protocol SHA-256 `{metadata['protocol_sha256']}`, "
             f"source SHA-256 `{metadata['source_sha256']}`)."
         )
-        RESULT_PATH.write_text(compose_decision_doc(markdown, entry, previous), encoding="utf-8", newline="\n")
+        result_path.write_text(compose_decision_doc(markdown, entry, previous), encoding="utf-8", newline="\n")
         try:
-            shown = RESULT_PATH.relative_to(ROOT).as_posix()
+            shown = result_path.relative_to(ROOT).as_posix()
         except ValueError:
-            shown = str(RESULT_PATH)
+            shown = str(result_path)
         print(f"Decision doc written: {shown}")
     return 0
 

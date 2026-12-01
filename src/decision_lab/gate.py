@@ -22,7 +22,7 @@ from .evaluation import (
     realization_seed,
     sample_realization,
 )
-from .policies import POLICIES, OptimizerConfig, make_optimizer
+from .policies import OVERFINANCING_POLICIES, POLICIES, OptimizerConfig, make_optimizer
 
 GATE_COMPARATORS = (
     "largest_first",
@@ -32,6 +32,13 @@ GATE_COMPARATORS = (
     "follow_up_plus_largest_first",
 )
 GATE_POLICIES = ("wait", "follow_up_all", *GATE_COMPARATORS, "optimizer", "optimizer_finance_only")
+
+# Protocol v2 (docs/implementation-gate-protocol-v2.md)
+GATE_V2_OVERFINANCING_COMPARATORS = ("finance_all_feasible", "treds_all_feasible")
+GATE_V2_COMPARATORS = (*GATE_COMPARATORS, *GATE_V2_OVERFINANCING_COMPARATORS)
+SHORTFALL_PRICE_PRIMARY = 0.36
+SHORTFALL_PRICES_ROBUSTNESS = (0.24, 0.60)
+E3_MIN_SHARE = 0.75
 
 POLICY_VERSION = "decision-lab-v3"
 MODEL_VERSION = "payment-timing-v2+financing-terms-v2"
@@ -62,6 +69,10 @@ class GateConfig:
     buyer_shock_probability: float = 0.10
     buyer_shock_days: tuple[int, int] = (7, 30)
     bootstrap_resamples: int = 5_000
+    # Protocol selection. Defaults are protocol v1 so GateConfig() stays the v1 official config.
+    protocol_version: Literal["v1", "v2"] = "v1"
+    comparators: tuple[str, ...] = GATE_COMPARATORS
+    follow_up_success_range: tuple[float, float] = (0.3, 0.7)
 
     def to_dict(self) -> dict:
         return {k: list(v) if isinstance(v, tuple) else v for k, v in asdict(self).items()}
@@ -80,6 +91,43 @@ def quick_gate_config() -> GateConfig:
         calibration_realizations=5,
         bootstrap_resamples=200,
     )
+
+
+def gate_config_v2() -> GateConfig:
+    """Official protocol v2 configuration (docs/implementation-gate-protocol-v2.md)."""
+    return GateConfig(
+        seed=20261215,
+        calibration_seed=20261115,
+        penalty_rate_grid=(0.36, 1.0, 4.0, 16.0),
+        protocol_version="v2",
+        comparators=GATE_V2_COMPARATORS,
+        follow_up_success_range=(0.4, 0.95),
+    )
+
+
+def quick_gate_config_v2() -> GateConfig:
+    """Tiny protocol v2 configuration for tests and smoke runs (never a decision)."""
+    return replace(
+        quick_gate_config(),
+        protocol_version="v2",
+        comparators=GATE_V2_COMPARATORS,
+        follow_up_success_range=(0.4, 0.95),
+    )
+
+
+def gate_policies(config: GateConfig) -> tuple[str, ...]:
+    """Every policy decided and evaluated in a gate run, in report order."""
+    return ("wait", "follow_up_all", *config.comparators, "optimizer", "optimizer_finance_only")
+
+
+def guard_comparators(config: GateConfig) -> tuple[str, ...]:
+    """Comparators that liquidity non-inferiority (v1 G1 / v2 L1) applies to."""
+    return tuple(name for name in config.comparators if name not in GATE_V2_OVERFINANCING_COMPARATORS)
+
+
+def economic_cost(total_action_cost: float, shortfall_amount_days: float, price: float) -> float:
+    """Protocol v2 total economic cost J_r = action cost + (r/365) * shortfall rupee-days."""
+    return total_action_cost + price / 365.0 * shortfall_amount_days
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +300,131 @@ def evaluate_gate_criteria(
     )
 
 
+class ComparatorCriteriaV2(BaseModel):
+    comparator: str
+    role: Literal["guard", "over-financing"]
+    portfolio_count: int
+    mean_dj_primary: float
+    ci_dj_primary: tuple[float, float]
+    mean_dj_robustness: dict[str, float]  # price (as text) -> mean dJ
+    e3_share: float
+    mean_dsf: float
+    ci_dsf: tuple[float, float]
+    e1: bool
+    e2: bool
+    e3: bool
+    l1_applies: bool
+    l1: bool
+    passed: bool
+    failures: list[str] = Field(default_factory=list)
+
+
+class GateDecisionV2(BaseModel):
+    protocol_version: Literal["v2"] = "v2"
+    decision: Literal["GO", "NO-GO", "INVALID"]
+    v0_wait_shortfall_rate: float
+    v0_pass: bool
+    shortfall_price_primary: float
+    shortfall_prices_robustness: tuple[float, ...]
+    comparators: dict[str, ComparatorCriteriaV2]
+    failures: list[str]
+
+
+def evaluate_gate_criteria_v2(
+    per_portfolio_diffs: dict[str, list[dict[str, float]]],
+    guard: tuple[str, ...],
+    wait_shortfall_rate: float,
+    resamples: int,
+    seed: int,
+) -> GateDecisionV2:
+    """Apply the pre-registered protocol v2 rule (V0, E1-E3 for all, L1 for guard comparators).
+
+    ``per_portfolio_diffs[K]`` holds one dict per portfolio with ``dSF`` and
+    ``dJ@<price>`` (optimizer minus comparator ``K``) for the primary and every
+    robustness price, e.g. ``{"dSF": -1.2, "dJ@0.36": -500.0, ...}``.
+    """
+    v0 = wait_shortfall_rate >= V0_MIN_WAIT_SHORTFALL_RATE
+    primary_key = f"dJ@{SHORTFALL_PRICE_PRIMARY}"
+    results: dict[str, ComparatorCriteriaV2] = {}
+    failures: list[str] = []
+    for comparator, rows in per_portfolio_diffs.items():
+        if not rows:
+            raise ValueError(f"No portfolio differences for comparator {comparator}")
+        n = len(rows)
+        pairs = [(row[primary_key], row["dSF"]) for row in rows]
+        ci_dj, ci_dsf = _bootstrap_ci(pairs, resamples, seed)
+        mean_dj = sum(p[0] for p in pairs) / n
+        mean_dsf = sum(p[1] for p in pairs) / n
+        robustness = {
+            str(price): sum(row[f"dJ@{price}"] for row in rows) / n for price in SHORTFALL_PRICES_ROBUSTNESS
+        }
+        e1 = mean_dj < 0 and ci_dj[1] < 0
+        e2 = all(value < 0 for value in robustness.values())
+        e3_share = sum(1 for row in rows if row[primary_key] <= 0) / n
+        e3 = e3_share >= E3_MIN_SHARE
+        l1_applies = comparator in guard
+        l1 = (mean_dsf <= G1_MAX_MEAN_DSF and ci_dsf[1] <= G1_MAX_CI_UPPER_DSF) if l1_applies else True
+
+        reasons: list[str] = []
+        if not e1:
+            reasons.append(
+                f"E1 failed vs {comparator}: mean dJ(r={SHORTFALL_PRICE_PRIMARY}) {mean_dj:+,.0f} INR, "
+                f"CI upper {ci_dj[1]:+,.0f} (need both < 0)"
+            )
+        if not e2:
+            shown = ", ".join(f"r={price}: {value:+,.0f}" for price, value in robustness.items())
+            reasons.append(f"E2 failed vs {comparator}: mean dJ {shown} INR (need all < 0)")
+        if not e3:
+            reasons.append(
+                f"E3 failed vs {comparator}: dJ <= 0 in {e3_share:.0%} of portfolios (need >= {E3_MIN_SHARE:.0%})"
+            )
+        if not l1:
+            reasons.append(
+                f"L1 failed vs {comparator}: mean dSF {mean_dsf:+.3f} days (limit +{G1_MAX_MEAN_DSF}), "
+                f"CI upper {ci_dsf[1]:+.3f} (limit +{G1_MAX_CI_UPPER_DSF})"
+            )
+        failures.extend(reasons)
+        results[comparator] = ComparatorCriteriaV2(
+            comparator=comparator,
+            role="guard" if l1_applies else "over-financing",
+            portfolio_count=n,
+            mean_dj_primary=mean_dj,
+            ci_dj_primary=ci_dj,
+            mean_dj_robustness=robustness,
+            e3_share=e3_share,
+            mean_dsf=mean_dsf,
+            ci_dsf=ci_dsf,
+            e1=e1,
+            e2=e2,
+            e3=e3,
+            l1_applies=l1_applies,
+            l1=l1,
+            passed=e1 and e2 and e3 and l1,
+            failures=reasons,
+        )
+
+    if not v0:
+        decision: Literal["GO", "NO-GO", "INVALID"] = "INVALID"
+        failures.insert(
+            0,
+            f"V0 failed: WAIT had a shortfall in {wait_shortfall_rate:.1%} of pairs "
+            f"(need >= {V0_MIN_WAIT_SHORTFALL_RATE:.0%})",
+        )
+    elif results and all(r.passed for r in results.values()):
+        decision = "GO"
+    else:
+        decision = "NO-GO"
+    return GateDecisionV2(
+        decision=decision,
+        v0_wait_shortfall_rate=wait_shortfall_rate,
+        v0_pass=v0,
+        shortfall_price_primary=SHORTFALL_PRICE_PRIMARY,
+        shortfall_prices_robustness=SHORTFALL_PRICES_ROBUSTNESS,
+        comparators=results,
+        failures=failures,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Experiment
 # ---------------------------------------------------------------------------
@@ -265,12 +438,16 @@ class GateResult(BaseModel):
     per_portfolio: list[dict]
     sensitivity: list[dict]
     optimizer_runtime_by_size: dict[str, float]
-    decision: GateDecision
-    ablation: GateDecision
+    decision: GateDecision | GateDecisionV2
+    ablation: GateDecision | GateDecisionV2
     elapsed_seconds: dict[str, float]
     # Portfolios where optimizer and optimizer_finance_only made identical decisions.
     ablation_identical_portfolios: int = 0
     optimizer_follow_up_invoices: int = 0
+    # Portfolios where the optimizer planned at least one follow-up (reported for v2).
+    optimizer_follow_up_portfolios: int = 0
+    # v1-style shortfall/cost criteria, reported alongside a v2 decision (not a criterion there).
+    v1_style_reference: GateDecision | None = None
 
 
 _METRICS = (
@@ -288,6 +465,7 @@ _METRICS = (
 
 def _gate_policy_functions(optimizer_config: OptimizerConfig) -> dict[str, Callable]:
     functions = {name: POLICIES[name] for name in GATE_POLICIES if name in POLICIES}
+    functions.update(OVERFINANCING_POLICIES)
     functions["optimizer"] = make_optimizer(optimizer_config)
     functions["optimizer_finance_only"] = make_optimizer(
         replace(optimizer_config, use_follow_up=False)
@@ -330,6 +508,29 @@ def select_calibration_row(rows: list[dict]) -> tuple[dict, str]:
     return chosen, "no config non-inferior; lowest mean shortfall days"
 
 
+def select_calibration_row_v2(rows: list[dict]) -> tuple[dict, str]:
+    """Protocol v2 calibration selection rule (pure).
+
+    Each row has ``risk_quantile``, ``shortfall_penalty_annual_rate``,
+    ``mean_j_primary`` (mean J at the primary shortfall price) and
+    ``qualifies`` (mean SF <= best guard comparator mean SF + tolerance).
+    Among qualifying rows the lowest mean J wins; if none qualifies, the
+    lowest mean J overall. Ties go to smaller q, then smaller rate.
+    """
+    if not rows:
+        raise ValueError("No calibration grid rows")
+
+    def key(r: dict) -> tuple[float, float, float]:
+        return (r["mean_j_primary"], r["risk_quantile"], r["shortfall_penalty_annual_rate"])
+
+    qualifying = [row for row in rows if row["qualifies"]]
+    if qualifying:
+        return min(qualifying, key=key), (
+            f"lowest mean J(r={SHORTFALL_PRICE_PRIMARY}) among configs non-inferior on shortfall days"
+        )
+    return min(rows, key=key), f"no config non-inferior; lowest mean J(r={SHORTFALL_PRICE_PRIMARY})"
+
+
 def calibrate_optimizer(
     config: GateConfig, progress: Callable[[str], None] | None = None
 ) -> tuple[OptimizerConfig, dict]:
@@ -345,17 +546,27 @@ def calibrate_optimizer(
         for q in config.risk_quantile_grid
         for rate in config.penalty_rate_grid
     ]
+    v2 = config.protocol_version == "v2"
+    comparators = config.comparators
+    guard = guard_comparators(config)
+    comparator_functions = {**POLICIES, **OVERFINANCING_POLICIES}
     sf_sums = {i: 0.0 for i in range(len(grid))}
     cost_sums = {i: 0.0 for i in range(len(grid))}
-    comp_sf = {k: 0.0 for k in GATE_COMPARATORS}
-    comp_cost = {k: 0.0 for k in GATE_COMPARATORS}
+    sad_sums = {i: 0.0 for i in range(len(grid))}
+    comp_sf = {k: 0.0 for k in comparators}
+    comp_cost = {k: 0.0 for k in comparators}
+    comp_sad = {k: 0.0 for k in comparators}
     pairs = 0
     portfolios = []
     for k, size in enumerate(config.portfolio_sizes):
         seed = config.calibration_seed + k
-        invoices, obligations, scenario = generate_gate_portfolio(seed, size)
+        invoices, obligations, scenario = generate_gate_portfolio(
+            seed, size, config.follow_up_success_range
+        )
         portfolios.append({"seed": seed, "size": size})
-        actions = {name: POLICIES[name](invoices, obligations, scenario) for name in GATE_COMPARATORS}
+        actions = {
+            name: comparator_functions[name](invoices, obligations, scenario) for name in comparators
+        }
         for index, opt_config in enumerate(grid):
             actions[f"grid-{index}"] = make_optimizer(opt_config)(invoices, obligations, scenario)
         for r in range(config.calibration_realizations):
@@ -368,33 +579,42 @@ def calibrate_optimizer(
             )
             outcomes = evaluate_on_realization(invoices, obligations, realized, days, actions)
             pairs += 1
-            for name in GATE_COMPARATORS:
+            for name in comparators:
                 comp_sf[name] += outcomes[name].shortfall_days
                 comp_cost[name] += outcomes[name].total_action_cost
+                comp_sad[name] += outcomes[name].shortfall_amount_days
             for index in range(len(grid)):
                 outcome = outcomes[f"grid-{index}"]
                 sf_sums[index] += outcome.shortfall_days
                 cost_sums[index] += outcome.total_action_cost
+                sad_sums[index] += outcome.shortfall_amount_days
         _say(progress, f"  calibration portfolio seed={seed} size={size} done")
 
-    comparator_means = {
-        name: {"mean_shortfall_days": comp_sf[name] / pairs, "mean_total_action_cost": comp_cost[name] / pairs}
-        for name in GATE_COMPARATORS
-    }
-    best_comparator_sf = min(v["mean_shortfall_days"] for v in comparator_means.values())
+    comparator_means = {}
+    for name in comparators:
+        row = {"mean_shortfall_days": comp_sf[name] / pairs, "mean_total_action_cost": comp_cost[name] / pairs}
+        if v2:
+            row["mean_j_primary"] = economic_cost(
+                comp_cost[name] / pairs, comp_sad[name] / pairs, SHORTFALL_PRICE_PRIMARY
+            )
+        comparator_means[name] = row
+    best_comparator_sf = min(comparator_means[name]["mean_shortfall_days"] for name in guard)
     rows = []
     for index, opt_config in enumerate(grid):
         mean_sf = sf_sums[index] / pairs
-        rows.append(
-            {
-                "risk_quantile": opt_config.risk_quantile,
-                "shortfall_penalty_annual_rate": opt_config.shortfall_penalty_annual_rate,
-                "mean_shortfall_days": mean_sf,
-                "mean_total_action_cost": cost_sums[index] / pairs,
-                "qualifies": mean_sf <= best_comparator_sf + CALIBRATION_SF_TOLERANCE,
-            }
-        )
-    chosen, rule = select_calibration_row(rows)
+        row = {
+            "risk_quantile": opt_config.risk_quantile,
+            "shortfall_penalty_annual_rate": opt_config.shortfall_penalty_annual_rate,
+            "mean_shortfall_days": mean_sf,
+            "mean_total_action_cost": cost_sums[index] / pairs,
+            "qualifies": mean_sf <= best_comparator_sf + CALIBRATION_SF_TOLERANCE,
+        }
+        if v2:
+            row["mean_j_primary"] = economic_cost(
+                cost_sums[index] / pairs, sad_sums[index] / pairs, SHORTFALL_PRICE_PRIMARY
+            )
+        rows.append(row)
+    chosen, rule = select_calibration_row_v2(rows) if v2 else select_calibration_row(rows)
     selected = OptimizerConfig(
         risk_quantile=chosen["risk_quantile"],
         shortfall_penalty_annual_rate=chosen["shortfall_penalty_annual_rate"],
@@ -457,12 +677,13 @@ def run_gate(
     )
 
     functions = _gate_policy_functions(optimizer_config)
+    policies = gate_policies(config)
     portfolio_count = config.portfolios_per_size * len(config.portfolio_sizes)
     per_pair: dict[str, dict[str, list[float]]] = {
-        name: {metric: [] for metric in _METRICS} for name in GATE_POLICIES
+        name: {metric: [] for metric in _METRICS} for name in policies
     }
     per_portfolio_means: list[dict[str, dict[str, float]]] = []
-    stability: dict[str, list[float]] = {name: [] for name in GATE_POLICIES}
+    stability: dict[str, list[float]] = {name: [] for name in policies}
     runtime_by_size: dict[int, list[float]] = {}
     sensitivity_acc: dict[tuple[str, int], list[tuple[int, float]]] = {}
     per_portfolio_rows: list[dict] = []
@@ -472,16 +693,17 @@ def run_gate(
     main_time = stability_time = sensitivity_time = decide_time = 0.0
     identical_portfolios = 0
     optimizer_follow_ups = 0
+    follow_up_portfolios = 0
 
     _say(progress, f"Phase 2/4: main run ({portfolio_count} portfolios x {config.realizations} realizations)")
     for p in range(portfolio_count):
         seed = config.seed + p
         size = config.portfolio_sizes[p % len(config.portfolio_sizes)]
-        invoices, obligations, scenario = generate_gate_portfolio(seed, size)
+        invoices, obligations, scenario = generate_gate_portfolio(seed, size, config.follow_up_success_range)
 
         t0 = time.perf_counter()
         actions: dict[str, list] = {}
-        for name in GATE_POLICIES:
+        for name in policies:
             t_policy = time.perf_counter()
             actions[name] = functions[name](invoices, obligations, scenario)
             if name == "optimizer":
@@ -489,10 +711,13 @@ def run_gate(
         decide_time += time.perf_counter() - t0
         if actions["optimizer"] == actions["optimizer_finance_only"]:
             identical_portfolios += 1
-        optimizer_follow_ups += sum(1 for a in actions["optimizer"] if a.action == "FOLLOW_UP")
+        portfolio_follow_ups = sum(1 for a in actions["optimizer"] if a.action == "FOLLOW_UP")
+        optimizer_follow_ups += portfolio_follow_ups
+        if portfolio_follow_ups:
+            follow_up_portfolios += 1
 
         t0 = time.perf_counter()
-        sums = {name: {metric: 0.0 for metric in _METRICS} for name in GATE_POLICIES}
+        sums = {name: {metric: 0.0 for metric in _METRICS} for name in policies}
         for r in range(config.realizations):
             realized, days = sample_realization(
                 invoices,
@@ -516,14 +741,14 @@ def run_gate(
                     pair_rows.append(row)
         means = {
             name: {metric: sums[name][metric] / config.realizations for metric in _METRICS}
-            for name in GATE_POLICIES
+            for name in policies
         }
         per_portfolio_means.append(means)
         main_time += time.perf_counter() - t0
 
         t0 = time.perf_counter()
         portfolio_stability = {}
-        for name in GATE_POLICIES:
+        for name in policies:
             value = decision_stability(functions[name], invoices, obligations, scenario, actions[name])
             stability[name].append(value)
             portfolio_stability[name] = value
@@ -563,7 +788,7 @@ def run_gate(
                         "dSF": means["optimizer"]["shortfall_days"] - means[comparator]["shortfall_days"],
                         "dCost": means["optimizer"]["total_action_cost"] - means[comparator]["total_action_cost"],
                     }
-                    for comparator in GATE_COMPARATORS
+                    for comparator in config.comparators
                 },
                 "diffs_finance_only": {
                     comparator: {
@@ -571,7 +796,7 @@ def run_gate(
                         "dCost": means["optimizer_finance_only"]["total_action_cost"]
                         - means[comparator]["total_action_cost"],
                     }
-                    for comparator in GATE_COMPARATORS
+                    for comparator in config.comparators
                 },
             }
         )
@@ -583,10 +808,10 @@ def run_gate(
     elapsed["sensitivity"] = sensitivity_time
 
     _say(progress, "Phase 3/4: summaries and sensitivity")
-    summaries = {name: _summarize_policy(per_pair[name], stability[name]) for name in GATE_POLICIES}
+    summaries = {name: _summarize_policy(per_pair[name], stability[name]) for name in policies}
     sensitivity = []
     for shock in shocks:
-        for name in GATE_POLICIES:
+        for name in policies:
             values = sensitivity_acc.get((name, shock), [])
             n = len(values) or 1
             sensitivity.append(
@@ -613,19 +838,45 @@ def run_gate(
                 )
                 for means in per_portfolio_means
             ]
-            for comparator in GATE_COMPARATORS
+            for comparator in config.comparators
         }
         totals = {
             comparator: (
                 sum(per_pair[optimizer_name]["total_action_cost"]),
                 sum(per_pair[comparator]["total_action_cost"]),
             )
-            for comparator in GATE_COMPARATORS
+            for comparator in config.comparators
         }
         return evaluate_gate_criteria(diffs, totals, wait_rate, config.bootstrap_resamples, config.seed)
 
-    decision = decide("optimizer")
-    ablation = decide("optimizer_finance_only")
+    def decide_v2(optimizer_name: str) -> GateDecisionV2:
+        prices = (SHORTFALL_PRICE_PRIMARY, *SHORTFALL_PRICES_ROBUSTNESS)
+
+        def row(means: dict[str, dict[str, float]], comparator: str) -> dict[str, float]:
+            opt, comp = means[optimizer_name], means[comparator]
+            values = {"dSF": opt["shortfall_days"] - comp["shortfall_days"]}
+            for price in prices:
+                values[f"dJ@{price}"] = economic_cost(
+                    opt["total_action_cost"], opt["shortfall_amount_days"], price
+                ) - economic_cost(comp["total_action_cost"], comp["shortfall_amount_days"], price)
+            return values
+
+        diffs = {
+            comparator: [row(means, comparator) for means in per_portfolio_means]
+            for comparator in config.comparators
+        }
+        return evaluate_gate_criteria_v2(
+            diffs, guard_comparators(config), wait_rate, config.bootstrap_resamples, config.seed
+        )
+
+    v1_reference: GateDecision | None = None
+    if config.protocol_version == "v2":
+        decision = decide_v2("optimizer")
+        ablation = decide_v2("optimizer_finance_only")
+        v1_reference = decide("optimizer")
+    else:
+        decision = decide("optimizer")
+        ablation = decide("optimizer_finance_only")
     elapsed["bootstrap"] = time.perf_counter() - t0
     elapsed["total"] = time.perf_counter() - started
 
@@ -655,6 +906,8 @@ def run_gate(
         elapsed_seconds=elapsed,
         ablation_identical_portfolios=identical_portfolios,
         optimizer_follow_up_invoices=optimizer_follow_ups,
+        optimizer_follow_up_portfolios=follow_up_portfolios,
+        v1_style_reference=v1_reference,
     )
 
 
@@ -713,7 +966,122 @@ def gate_cost_caveat(decision: GateDecision) -> str | None:
     )
 
 
+def _criteria_table_v2(decision: GateDecisionV2) -> list[str]:
+    robust = list(decision.shortfall_prices_robustness)
+    lines = [
+        f"| Comparator | role | mean dJ(r={decision.shortfall_price_primary}) (INR) | 95% CI dJ | "
+        + " | ".join(f"mean dJ(r={p})" for p in robust)
+        + " | E3 share | mean dSF (days) | 95% CI dSF | E1 | E2 | E3 | L1 | Pass |",
+        "|---|---|---:|---:|" + "---:|" * len(robust) + "---:|---:|---:|:-:|:-:|:-:|:-:|:-:|",
+    ]
+    for name, c in decision.comparators.items():
+        robust_cells = " | ".join(f"{c.mean_dj_robustness[str(p)]:+,.0f}" for p in robust)
+        l1 = ("yes" if c.l1 else "no") if c.l1_applies else "n/a"
+        lines.append(
+            f"| {name} | {c.role} | {c.mean_dj_primary:+,.0f} | [{c.ci_dj_primary[0]:+,.0f}, {c.ci_dj_primary[1]:+,.0f}] "
+            f"| {robust_cells} | {c.e3_share:.0%} | {c.mean_dsf:+.2f} | [{c.ci_dsf[0]:+.2f}, {c.ci_dsf[1]:+.2f}] "
+            f"| {'yes' if c.e1 else 'no'} | {'yes' if c.e2 else 'no'} | {'yes' if c.e3 else 'no'} | {l1} "
+            f"| {'PASS' if c.passed else 'FAIL'} |"
+        )
+    return lines
+
+
+def render_gate_markdown_v2(result: GateResult) -> str:
+    d = result.decision
+    a = result.ablation
+    assert isinstance(d, GateDecisionV2) and isinstance(a, GateDecisionV2)
+    meta = result.metadata
+    portfolio_total = int(meta.get("portfolio_count") or 0)
+    lines: list[str] = [
+        "# Implementation Gate Result: Protocol v2 (cost-bounded)",
+        "",
+        f"Decision: **{d.decision}**",
+        "",
+        f"- Experiment: `{meta.get('experiment_id', 'n/a')}`",
+        f"- Protocol: `docs/implementation-gate-protocol-v2.md` (SHA-256 `{meta.get('protocol_sha256', 'n/a')}`)",
+        f"- Commit: `{meta.get('commit_sha') or 'unknown'}`; working tree dirty: `{meta.get('working_tree_dirty')}`",
+        f"- Source SHA-256: `{meta.get('source_sha256', 'n/a')}`",
+        f"- Policy version: `{meta.get('policy_version')}`; model version: `{meta.get('model_version')}`",
+        f"- Portfolios: {portfolio_total}; paired (portfolio, realization) units: {meta.get('pairs')}",
+        f"- Calibrated optimizer: q = {meta['optimizer_config']['risk_quantile']}, "
+        f"penalty rate = {meta['optimizer_config']['shortfall_penalty_annual_rate']}/yr",
+        f"- Shortfall price: primary r = {d.shortfall_price_primary}/yr; robustness r = "
+        f"{', '.join(str(p) for p in d.shortfall_prices_robustness)}/yr. "
+        "J_r = financing cost + follow-up cost + (r/365) x shortfall rupee-days.",
+        "",
+        "## What the decision means",
+        "",
+    ]
+    if d.decision == "GO":
+        lines.append(
+            "The optimizer had lower total economic cost than every comparator, including the two policies that "
+            "finance everything, at the primary shortfall price (with a bootstrap CI below zero), at both "
+            "robustness prices and in at least 75% of portfolios, and it was not worse on shortfall days than "
+            "the five gap-filling baselines. On this synthetic protocol it protects liquidity at an acceptable "
+            "cost. This is not evidence of real-world performance."
+        )
+    elif d.decision == "NO-GO":
+        lines.append(
+            "The optimizer did not meet every pre-registered v2 criterion against every comparator, so it is "
+            "not shown to be cost-efficient on this protocol. Further optimizer work needs a new protocol version "
+            "and a new run; the v1 GO (lower shortfall days at higher cost) is unchanged but does not establish "
+            "cost efficiency."
+        )
+    else:
+        lines.append(
+            "The run is INVALID: the validity check V0 failed "
+            f"(WAIT shortfall rate {d.v0_wait_shortfall_rate:.1%}, needed >= {V0_MIN_WAIT_SHORTFALL_RATE:.0%}). "
+            "No GO/NO-GO is issued."
+        )
+    lines += [
+        "",
+        "## Criteria",
+        "",
+        f"- V0 validity: WAIT had at least one shortfall day in {d.v0_wait_shortfall_rate:.1%} of pairs "
+        f"({'pass' if d.v0_pass else 'FAIL'}; need >= {V0_MIN_WAIT_SHORTFALL_RATE:.0%}).",
+        "- d = optimizer minus comparator, per portfolio (mean over realizations); CI = 95% paired percentile "
+        "bootstrap over portfolios. Negative dJ means the optimizer is cheaper in total economic cost.",
+        "- E1-E3 apply to all comparators; L1 (shortfall-day non-inferiority) applies to the guard comparators only.",
+        "",
+        *_criteria_table_v2(d),
+        "",
+    ]
+    if d.failures:
+        lines += ["### Failed criteria", ""] + [f"- {f}" for f in d.failures] + [""]
+
+    lines += [
+        "## Follow-up exercise and ablation (reported, not a criterion)",
+        "",
+        f"The optimizer planned follow-ups in {result.optimizer_follow_up_portfolios} of {portfolio_total} "
+        f"portfolios ({result.optimizer_follow_up_invoices} follow-ups in total). Optimizer and "
+        f"`optimizer_finance_only` decided identically in {result.ablation_identical_portfolios} of "
+        f"{portfolio_total} portfolios.",
+        "",
+    ]
+    if portfolio_total and result.ablation_identical_portfolios == portfolio_total:
+        lines.append("Follow-up not exercised in this gate; the ablation is uninformative.")
+    else:
+        lines.append(f"The ablation is informative. Ablation decision under v2: **{a.decision}**.")
+    lines += ["", *_criteria_table_v2(a), ""]
+
+    ref = result.v1_style_reference
+    if ref is not None:
+        lines += [
+            "## v1-style reference (not a v2 criterion)",
+            "",
+            "The v1 shortfall-day and cost criteria applied to the same pairs, for comparison with the v1 result. "
+            f"v1-style outcome on these pairs: **{ref.decision}**.",
+            "",
+            *_criteria_table(ref),
+            "",
+        ]
+    lines += _common_sections(result)
+    return "\n".join(lines)
+
+
 def render_gate_markdown(result: GateResult) -> str:
+    if isinstance(result.decision, GateDecisionV2):
+        return render_gate_markdown_v2(result)
     d = result.decision
     a = result.ablation
     meta = result.metadata
@@ -794,7 +1162,14 @@ def render_gate_markdown(result: GateResult) -> str:
         lines.append(
             "The main decision is not GO, so there is no GO whose dependence on follow-up needs to be assessed."
         )
-    lines += ["", "## Policy summary (main run, all pairs)", ""]
+    lines += _common_sections(result)
+    return "\n".join(lines)
+
+
+def _common_sections(result: GateResult) -> list[str]:
+    """Policy summary, calibration, sensitivity, runtime, limitations and config (v1 and v2)."""
+    v2 = isinstance(result.decision, GateDecisionV2)
+    lines: list[str] = ["", "## Policy summary (main run, all pairs)", ""]
     lines += [
         "| Policy | mean SF days | p50 | p90 | share with SF | mean SF amount-days | mean min cash | mean financing cost | mean follow-up cost | mean total cost | mean unnecessary financing (amount / cost) | mean liquidity gained | mean stability |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -818,17 +1193,38 @@ def render_gate_markdown(result: GateResult) -> str:
         f"- Best comparator mean SF: {cal['best_comparator_mean_shortfall_days']:.3f} days; tolerance +{cal['tolerance_days']} days.",
         f"- Selection: {cal['selection_rule']}.",
         "",
-        "| q | penalty rate /yr | mean SF days | mean total cost (INR) | non-inferior | selected |",
-        "|---:|---:|---:|---:|:-:|:-:|",
     ]
+    if v2:
+        lines += [
+            f"| q | penalty rate /yr | mean SF days | mean total cost (INR) | mean J(r={SHORTFALL_PRICE_PRIMARY}) (INR) | non-inferior | selected |",
+            "|---:|---:|---:|---:|---:|:-:|:-:|",
+        ]
+    else:
+        lines += [
+            "| q | penalty rate /yr | mean SF days | mean total cost (INR) | non-inferior | selected |",
+            "|---:|---:|---:|---:|:-:|:-:|",
+        ]
     for row in cal["grid"]:
+        j_cell = f" {_inr(row['mean_j_primary'])} |" if v2 else ""
         lines.append(
             f"| {row['risk_quantile']} | {row['shortfall_penalty_annual_rate']} | {row['mean_shortfall_days']:.3f} "
-            f"| {_inr(row['mean_total_action_cost'])} | {'yes' if row['qualifies'] else 'no'} | {'**yes**' if row['selected'] else ''} |"
+            f"| {_inr(row['mean_total_action_cost'])} |{j_cell} {'yes' if row['qualifies'] else 'no'} | {'**yes**' if row['selected'] else ''} |"
         )
-    lines += ["", "| Comparator (calibration) | mean SF days | mean total cost (INR) |", "|---|---:|---:|"]
-    for name, row in cal["comparators"].items():
-        lines.append(f"| {name} | {row['mean_shortfall_days']:.3f} | {_inr(row['mean_total_action_cost'])} |")
+    if v2:
+        lines += [
+            "",
+            f"| Comparator (calibration) | mean SF days | mean total cost (INR) | mean J(r={SHORTFALL_PRICE_PRIMARY}) (INR) |",
+            "|---|---:|---:|---:|",
+        ]
+        for name, row in cal["comparators"].items():
+            lines.append(
+                f"| {name} | {row['mean_shortfall_days']:.3f} | {_inr(row['mean_total_action_cost'])} "
+                f"| {_inr(row['mean_j_primary'])} |"
+            )
+    else:
+        lines += ["", "| Comparator (calibration) | mean SF days | mean total cost (INR) |", "|---|---:|---:|"]
+        for name, row in cal["comparators"].items():
+            lines.append(f"| {name} | {row['mean_shortfall_days']:.3f} | {_inr(row['mean_total_action_cost'])} |")
 
     lines += [
         "",
@@ -861,7 +1257,15 @@ def render_gate_markdown(result: GateResult) -> str:
         "- No real data: no real payment histories, financing terms or MSME cash books were used.",
         "- No commits at run time: the run is identified by the protocol SHA-256, source SHA-256 and "
         "the dirty working-tree flag rather than a clean commit.",
-        "- The percentile bootstrap over a small number of portfolio clusters can under-cover; G3 is the robustness guard.",
+        "- The percentile bootstrap over a small number of portfolio clusters can under-cover; "
+        f"{'E3' if v2 else 'G3'} is the robustness guard.",
+    ]
+    if v2:
+        lines.append(
+            "- The shortfall price is an assumption, not a measured rate; E2 checks the conclusion at "
+            f"{' and '.join(str(p) for p in SHORTFALL_PRICES_ROBUSTNESS)} a year."
+        )
+    lines += [
         "",
         "## Full configuration",
         "",
@@ -870,4 +1274,4 @@ def render_gate_markdown(result: GateResult) -> str:
         "```",
         "",
     ]
-    return "\n".join(lines)
+    return lines

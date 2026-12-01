@@ -164,7 +164,9 @@ GATE_HISTORY_COUNTS = (0, 2, 4, 8, 15, 30, 60)
 
 
 def generate_gate_portfolio(
-    seed: int, invoice_count: int
+    seed: int,
+    invoice_count: int,
+    follow_up_success_range: tuple[float, float] = (0.3, 0.7),
 ) -> tuple[list[Invoice], list[Obligation], Scenario]:
     """Synthetic 13-week portfolio for the implementation gate.
 
@@ -172,7 +174,15 @@ def generate_gate_portfolio(
     overdue and future due dates, an obligation load close to the receivable
     book, TReDS (advance 1.0, no facility limit) and an OD facility capped at
     15-35% of receivables. Synthetic only.
+
+    ``follow_up_success_range`` is the uniform range of the follow-up success
+    probability: (0.3, 0.7) for gate protocol v1, (0.4, 0.95) for v2. The draw
+    consumes the same random stream either way, so every other field of a
+    portfolio is identical across ranges for the same seed.
     """
+    low, high = follow_up_success_range
+    if not 0.0 <= low <= high <= 1.0:
+        raise ValueError("follow_up_success_range must satisfy 0 <= low <= high <= 1")
     if invoice_count < 1:
         raise ValueError("invoice_count must be at least 1")
     rng = random.Random(seed)
@@ -269,7 +279,7 @@ def generate_gate_portfolio(
         minimum_cash_buffer=buffer,
         horizon_days=horizon,
         follow_up_acceleration_days=rng.choice([3, 7, 10, 14]),
-        follow_up_success_probability=round(rng.uniform(0.3, 0.7), 3),
+        follow_up_success_probability=round(rng.uniform(low, high), 3),
         follow_up_cost_per_invoice=1_000.0,
         payment_delay_shock_days=0,
         seed=seed,
